@@ -1,0 +1,45 @@
+{
+  "topic": "剪滞理论在复合材料力学分析中的应用",
+  "direct_terms": [
+    "shear lag",
+    "shear-lag",
+    "shearlag",
+    "剪滞",
+    "剪滞理论",
+    "Cox shear lag",
+    "Hedgepeth model",
+    "Cox model",
+    "Kelly-Tyson",
+    "tension-shear chain"
+  ],
+  "material_terms": [
+    "composite",
+    "composites",
+    "fiber",
+    "fibre",
+    "laminate",
+    "interphase",
+    "polymer substrate",
+    "staggered",
+    "nanoplatelet",
+    "复合材料",
+    "层合板",
+    "纤维"
+  ],
+  "expansion_terms": [
+    "interfacial stress transfer",
+    "load transfer",
+    "stress recovery",
+    "stress redistribution",
+    "fiber break displacement",
+    "fibre break displacement",
+    "fiber fragmentation",
+    "critical fiber length",
+    "interfacial debonding",
+    "fiber pull-out",
+    "应力传递",
+    "界面脱粘"
+  ],
+  "inclusion_rule": "研究在复材、复材构件或异质材料界面直接建立、应用或定量对照剪滞模型，并有摘要或方法正文证据。",
+  "exclusion_rule": "仅在背景中引用剪滞、普通剪切试验、单一钢构件截面剪力滞不作为直接应用。证据不足时保留待核实。"
+}

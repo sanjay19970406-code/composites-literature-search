@@ -1,0 +1,247 @@
+{
+  "journals": [
+    {
+      "id": "CSTE",
+      "title": "Composites Science and Technology",
+      "issn": "0266-3538",
+      "aliases": [
+        "CST",
+        "Compos Sci Technol"
+      ],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "COMPA",
+      "title": "Composites Part A: Applied Science and Manufacturing",
+      "issn": "1359-835X",
+      "aliases": [
+        "Composites Part A",
+        "Part A"
+      ],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "COMPB",
+      "title": "Composites Part B: Engineering",
+      "issn": "1359-8368",
+      "aliases": [
+        "Composites Part B",
+        "Part B"
+      ],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "COMPSTRUCT",
+      "title": "Composite Structures",
+      "issn": "0263-8223",
+      "aliases": [
+        "Compos Struct"
+      ],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "COMPCOM",
+      "title": "Composites Communications",
+      "issn": "2452-2139",
+      "aliases": [
+        "Compos Commun"
+      ],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "TWS",
+      "title": "Thin-Walled Structures",
+      "issn": "0263-8231",
+      "aliases": [
+        "Thin-Walled Structure"
+      ],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "IJSS",
+      "title": "International Journal of Solids and Structures",
+      "issn": "0020-7683",
+      "aliases": [],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "JMPS",
+      "title": "Journal of the Mechanics and Physics of Solids",
+      "issn": "0022-5096",
+      "aliases": [],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "CMAME",
+      "title": "Computer Methods in Applied Mechanics and Engineering",
+      "issn": "0045-7825",
+      "aliases": [],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "EFM",
+      "title": "Engineering Fracture Mechanics",
+      "issn": "0013-7944",
+      "aliases": [],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "CARBON",
+      "title": "Carbon",
+      "issn": "0008-6223",
+      "aliases": [],
+      "group": "基础名录",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "MOM",
+      "title": "Mechanics of Materials",
+      "issn": "0167-6636",
+      "aliases": [
+        "Mech Mater"
+      ],
+      "group": "试点补充",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "EJM_A",
+      "title": "European Journal of Mechanics - A/Solids",
+      "issn": "0997-7538",
+      "aliases": [
+        "EJM-A",
+        "EJM A/Solids"
+      ],
+      "group": "试点补充",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "AMM",
+      "title": "Applied Mathematics and Mechanics (English Edition)",
+      "issn": "0253-4827",
+      "aliases": [
+        "AMM English Edition"
+      ],
+      "group": "试点补充",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus"
+      ]
+    },
+    {
+      "id": "IJMS",
+      "title": "International Journal of Mechanical Sciences",
+      "issn": "0020-7403",
+      "aliases": [],
+      "group": "试点补充",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "JECS",
+      "title": "Journal of the European Ceramic Society",
+      "issn": "0955-2219",
+      "aliases": [
+        "J Eur Ceram Soc"
+      ],
+      "group": "试点补充",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus",
+        "ScienceDirect"
+      ]
+    },
+    {
+      "id": "ACHM",
+      "title": "Advanced Composites and Hybrid Materials",
+      "issn": "2522-0128",
+      "aliases": [],
+      "group": "试点补充",
+      "sources": [
+        "Crossref",
+        "OpenAlex",
+        "Scopus"
+      ]
+    }
+  ]
+}
