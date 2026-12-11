@@ -91,10 +91,28 @@ python -B scripts/elsevier.py verify-no-leak --paths 你的研究目录 你的�
 2. **默认配额守卫**：每轮在线检索最多发出 `600` 次实时 Elsevier 请求（`--elsevier-max-calls`），每周配额响应头 `X-RateLimit-Remaining` 低于或等于 `2,000` 次保底线（`--elsevier-reserve`）时触发保护。
 3. **退出码 `3` 断点暂停与确认续传**：触发单次上限或每周保底线时，脚本先保存全部已取回缓存并干净退出（退出码 `3`），打印本次已用次数、本周剩余额度、配额重置时间以及预估尚需次数。确认继续后，按原目录再跑一次即可零重复扣费续传；若明确允许动用每周保底额度，请附带 `--allow-below-reserve` 并按需要下调 `--elsevier-reserve`。
 
-## 六、常见问题排查
+## 六、Antigravity 客户端免弹窗白名单配置（可选推荐）
+
+由于联网检索与读取家目录 `.env` 需要在标准沙箱外（`BypassSandbox: true`）执行，Antigravity 默认会在每次运行 Python 脚本时请求人工确认。可在客户端添加一条限定于本技能脚本目录的放行规则，实现安全自动执行（仅放行本技能的 4 个标准库脚本，不放开全局任意 `python` 命令）：
+
+1. 打开 Antigravity 客户端 **Settings → Permissions → This Computer → Terminal commands**（若当前工作区在 **Settings → Projects** 中启用了独立项目权限，请确认其处于 **Inherit Global** 或在项目级同步添加）。
+2. 点击 **Add**，左侧选择 **Allow**，按操作系统填入以下 **1 条 `regex:` 规则**（将 `<你的用户名>` 替换为实际系统用户名；若技能安装在项目级 `.agents/skills/` 等其他位置，将中间路径替换为实际目录即可）：
+
+   - **Windows 环境（PowerShell / `cmd`）**：Windows Shell 下普通文本规则要求整行逐字完全一致，必须使用 `regex:` 正则前缀并兼容盘符剥离与斜杠归一化：
+     ```text
+     regex:python -B (?:[A-Za-z]:)?[\\/]Users[\\/]<你的用户名>[\\/]\.gemini[\\/]config[\\/]skills[\\/]composites-literature-search[\\/]scripts[\\/](?:elsevier|search|plan|export_review)\.py(?: .*)?
+     ```
+   - **macOS / Linux 环境**：
+     ```text
+     regex:python -B /(?:Users|home)/<你的用户名>/\.gemini/config/skills/composites-literature-search/scripts/(?:elsevier|search|plan|export_review)\.py(?: .*)?
+     ```
+
+## 七、常见问题排查
 
 | 现象 | 常见原因 | 排查建议 |
 |---|---|---|
-| `check-env` 返回 `elsevier_api_key: false` | `.env` 路径不在当前用户家目录，或变量名拼写有误、保存成了 `.env.txt` | 在 PowerShell 运行 `Test-Path $HOME\.env` 核查真实文件名，确保键名严格为 `ELSEVIER_API_KEY=` |
+| 本机终端 `check-env` 为 `true`，但代理运行时报 `false` | 代理在隔离家目录的标准沙箱（`BypassSandbox: false`）内执行了检测 | 更新至最新版 `SKILL.md`，确保 `check-env` 与在线检索步骤以 `BypassSandbox: true` 运行 |
+| 已添加 `Terminal commands` 放行规则，运行脚本仍每次弹窗 | Windows 下填入了不带 `regex:` 的普通文本前缀，或项目级设置覆盖了全局规则 | 改用第六节的 `regex:` 整行正则规则，并确认项目权限处于 `Inherit Global` 且无更高优先级的 `Ask` 通配项 |
+| 本机终端运行 `check-env` 也返回 `elsevier_api_key: false` | `.env` 路径不在当前用户家目录，或变量名拼写有误、保存成了 `.env.txt` | 在 PowerShell 运行 `Test-Path $HOME\.env` 核查真实文件名，确保键名严格为 `ELSEVIER_API_KEY=` |
 | `ScienceDirect` 仅返回题名或报 `401/403` | 当前网络脱离了学校校园网或未启用校外 VPN，或目标刊不在学校订阅年份内 | 确认已连入校园网或开启学校 VPN；如确需校外直连，向高校图书馆咨询是否提供 `InstToken` |
 | `Scopus` 与 `ScienceDirect` 都报权限不足 | 新建 Key 尚未完全同步，或填写表单时未勾选学术/TDM 条款 | 等待数分钟后重试，或在开发者后台核对 Key 状态是否为 Active |

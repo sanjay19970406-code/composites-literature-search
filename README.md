@@ -55,6 +55,12 @@ composites-literature-search/
 
 将本仓库目录放置于 Antigravity 技能目录（例如 `~/.gemini/config/skills/composites-literature-search`）后，即可在对话中直接提出复合材料力学检索需求，或在 App / CLI 中通过 `/composites-literature-search` 主动调用本技能。
 
+由于读取家目录 `~/.env` 与访问外部文献接口需要在标准沙箱外（`BypassSandbox: true`）执行，如需免除每次调用脚本时的权限确认弹窗，可在 Antigravity 客户端 **Settings → Permissions → This Computer → Terminal commands** 中添加一条限定于本技能脚本目录的 `Allow` 规则（以 Windows 全局目录为例，将 `<用户名>` 替换为实际系统用户名，macOS/Linux 及排障说明详见 [references/elsevier-api-setup.md](references/elsevier-api-setup.md) 第六节）：
+
+```text
+regex:python -B (?:[A-Za-z]:)?[\\/]Users[\\/]<用户名>[\\/]\.gemini[\\/]config[\\/]skills[\\/]composites-literature-search[\\/]scripts[\\/](?:elsevier|search|plan|export_review)\.py(?: .*)?
+```
+
 ### 脚本工作流（Python 3.7+，纯标准库）
 
 1. **检查可用凭据（只返回布尔值）**：
