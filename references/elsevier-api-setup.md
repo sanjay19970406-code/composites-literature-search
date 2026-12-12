@@ -107,7 +107,13 @@ printf "Enter ELSEVIER_API_KEY (typing hidden): " && read -rs val && echo && [ $
      python -B scripts/elsevier.py migrate-cache --from 旧课题目录/.literature-cache --delete-source
      ```
    - 一旦当前版本升级检查无遗留告警（或执行 `--dismiss-legacy-check` 后），后续每次常规调用 `check-env` 将直接跳过目录扫描，不再打扰。
-4. **交付前零泄露验证**：
+4. **短名单双向撤稿与勘误自动复核（v3.3.0，免有限额接口配额）**：
+   - 执行 `elsevier.py digest` 汇总入选文献正文时，脚本默认免费并发请求 Crossref 单篇端点、Crossref `filter=updates:<DOI>` 反向更新查询及 OpenAlex 单篇 `is_retracted`（缓存 24 小时保鲜）；也可单独调用以下命令复核并同步写回候选清单与后续导出的 Markdown 报告：
+     ```bash
+     python -B scripts/elsevier.py check-updates --dois-file SHORTLIST.txt --run-dir RUN_DIR --apply-to-run-dir
+     ```
+   - 提示：从出版商网页挂出撤稿或勘误公告至 Crossref / Retraction Watch / OpenAlex 完成索引通常有数天至数周滞后；且出版商未分配新 DOI 的静默原位微调仍需在最终引用前结合出版商正文页核实。
+5. **交付前零泄露验证**：
    ```bash
    python -B scripts/elsevier.py verify-no-leak --paths 你的研究目录 你的缓存目录
    ```

@@ -99,11 +99,19 @@ def rows_for_review(candidates, discoveries, decisions, journal_ids, years):
                                ('doi', 'openalex_id', 'journal_id', 'journal', 'title', 'authors', 'volume',
                                 'issue', 'pages_or_number', 'print_date', 'online_date', 'published_date',
                                 'openalex_year', 'year_basis', 'abstract', 'abstract_source', 'paper_url',
-                                'open_access_url', 'matches')}
-                papers[key].update(record_id=raw.get('record_id') or key, channels=[], discovery_events=[])
+                                'open_access_url', 'matches', 'is_retracted', 'update_status', 'post_pub_updates')}
+                papers[key].update(
+                    record_id=raw.get('record_id') or key,
+                    channels=[],
+                    discovery_events=[],
+                    is_retracted=bool(papers[key].get('is_retracted')),
+                    update_status=papers[key].get('update_status') or '',
+                    post_pub_updates=list(papers[key].get('post_pub_updates') or []),
+                )
             p = papers[key]
             if jid != p['journal_id']:
                 raise ValueError('同一文献标识对应多个期刊 {}'.format(key))
+            elsevier.merge_post_pub_record(p, raw)
             for field in ('doi', 'authors', 'volume', 'issue', 'pages_or_number', 'paper_url', 'open_access_url'):
                 if not p.get(field) and raw.get(field):
                     p[field] = raw[field]
@@ -154,7 +162,8 @@ COLS = [('record_id', '记录标识'), ('status', '筛选判定'), ('reviewed', 
         ('material', '材料与结构'), ('method', '模型或方法'), ('application', '专题在文中的用途'),
         ('finding', '与专题相关的结论'), ('verification', '验证情况与适用条件'), ('evidence_level', '证据层级'),
         ('evidence_location', '证据位置'), ('evidence_url', '证据来源'), ('channels', '发现渠道'),
-        ('matches', '命中字段和用词'), ('discovery_events', '独立补检记录')]
+        ('matches', '命中字段和用词'), ('discovery_events', '独立补检记录'),
+        ('update_status', '出版后状态'), ('post_pub_updates', '撤稿或勘误关联')]
 
 
 def write_table(path, rows):
@@ -199,6 +208,15 @@ def report(plan, manifest, papers, aliases, synthesis, coverage, version):
                 lines.append('  - {}。{}。'.format(link(p['evidence_location'], p['evidence_url']), link('正式刊年依据', p['year_source_url'])))
             else:
                 lines.append('  - ' + safe_md(p['reason']))
+            if p.get('is_retracted') or p.get('update_status'):
+                notice_dois = '；'.join(
+                    n.get('notice_doi') for n in (p.get('post_pub_updates') or [])
+                    if isinstance(n, dict) and n.get('notice_doi')
+                )
+                lines.append('  - 出版后状态警示：{}（关联说明 DOI：{}）。'.format(
+                    safe_md(p.get('update_status') or 'retracted'),
+                    safe_md(notice_dois or '无'),
+                ))
         if not group:
             lines.append('本轮此类文献为 0 篇。')
         lines.append('')
@@ -336,4 +354,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-

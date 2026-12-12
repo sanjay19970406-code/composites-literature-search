@@ -23,8 +23,10 @@ import elsevier  # noqa: E402
 import publishers  # noqa: E402
 
 
-CR_FIELDS = "DOI,ISSN,title,author,published,published-print,published-online,container-title,volume,issue,page,article-number,abstract,URL,type"
-OA_FIELDS = "id,doi,display_name,publication_year,publication_date,authorships,abstract_inverted_index,keywords,biblio,best_oa_location,primary_location,type"
+LEGACY_CR_FIELDS = "DOI,ISSN,title,author,published,published-print,published-online,container-title,volume,issue,page,article-number,abstract,URL,type"
+CR_FIELDS = LEGACY_CR_FIELDS + ",update-to,updated-by,relation"
+LEGACY_OA_FIELDS = "id,doi,display_name,publication_year,publication_date,authorships,abstract_inverted_index,keywords,biblio,best_oa_location,primary_location,type"
+OA_FIELDS = LEGACY_OA_FIELDS + ",is_retracted"
 REGISTRY = Path(__file__).resolve().parents[1] / "references" / "journals.json"
 GROUPS = ("direct_terms", "material_terms", "expansion_terms")
 
@@ -133,12 +135,14 @@ def date(item, key):
 def crossref_record(item):
     authors = [" ".join(filter(None, [a.get("given"), a.get("family")])) or a.get("name", "")
                for a in item.get("author", [])]
+    upd = elsevier.extract_crossref_update_info(item)
     return dict(doi=item.get("DOI", ""), title=clean(next(iter(item.get("title") or []), "")),
                 authors=authors, volume=item.get("volume"), issue=item.get("issue"),
                 pages_or_number=item.get("article-number") or item.get("page"), print_date=date(item, "published-print"),
                 online_date=date(item, "published-online"), published_date=date(item, "published"),
                 abstract=clean(item.get("abstract")), abstract_source="Crossref", paper_url=item.get("URL"),
-                document_type=item.get("type"))
+                document_type=item.get("type"), is_retracted=upd["is_retracted"],
+                update_status=upd["update_status"], post_pub_updates=upd["post_pub_updates"])
 
 
 def openalex_record(item):
@@ -148,20 +152,28 @@ def openalex_record(item):
     loc = item.get("best_oa_location") or {}
     primary = item.get("primary_location") or {}
     is_oa = bool(loc.get("is_oa") or loc.get("pdf_url") or loc.get("landing_page_url"))
-    return dict(doi=item.get("doi"), openalex_id=item.get("id"), title=clean(item.get("display_name")),
+    title = clean(item.get("display_name"))
+    doc_type = item.get("type")
+    sig_status, sig_retracted = elsevier.detect_title_update_signal(title, doc_type=doc_type or "")
+    is_ret = bool(item.get("is_retracted") or sig_retracted)
+    upd_st = "retracted" if is_ret else sig_status
+    return dict(doi=item.get("doi"), openalex_id=item.get("id"), title=title,
                 authors=[a.get("author", {}).get("display_name", "") for a in item.get("authorships", [])],
                 volume=b.get("volume"), issue=b.get("issue"),
                 pages_or_number="–".join(dict.fromkeys(str(p) for p in (b.get("first_page"), b.get("last_page")) if p)),
                 openalex_year=item.get("publication_year"), openalex_date=item.get("publication_date"),
                 abstract=clean(abstract), abstract_source="OpenAlex", open_access_url=loc.get("pdf_url") or loc.get("landing_page_url"),
                 paper_url=primary.get("landing_page_url"), keywords=[k["display_name"] for k in item.get("keywords", []) if k.get("display_name")],
-                document_type=item.get("type"), is_oa=is_oa)
+                document_type=doc_type, is_oa=is_oa, is_retracted=is_ret, update_status=upd_st, post_pub_updates=[])
 
 
 def springer_record(item):
+    title = clean(item.get("title"))
+    doc_type = item.get("document_type") or ""
+    sig_status, sig_retracted = elsevier.detect_title_update_signal(title, doc_type=doc_type)
     return dict(
         doi=item.get("doi") or "",
-        title=clean(item.get("title")),
+        title=title,
         authors=item.get("authors") or [],
         keywords=item.get("keywords") or [],
         volume=item.get("volume") or "",
@@ -174,8 +186,11 @@ def springer_record(item):
         abstract=clean(item.get("abstract")),
         abstract_source=item.get("abstract_source") or "",
         paper_url="",
-        document_type=item.get("document_type") or "",
+        document_type=doc_type,
         is_oa=item.get("is_oa"),
+        is_retracted=sig_retracted,
+        update_status="retracted" if sig_retracted else sig_status,
+        post_pub_updates=[],
     )
 
 
@@ -184,9 +199,12 @@ def scopus_record(item):
     if not parsed:
         return {}
     abstract = clean(parsed.get("abstract"))
+    title = clean(parsed.get("title"))
+    doc_type = parsed.get("document_type") or ""
+    sig_status, sig_retracted = elsevier.detect_title_update_signal(title, doc_type=doc_type)
     return dict(
         doi=parsed.get("doi") or "",
-        title=clean(parsed.get("title")),
+        title=title,
         authors=parsed.get("authors") or [],
         keywords=parsed.get("keywords") or [],
         volume=parsed.get("volume") or "",
@@ -199,8 +217,11 @@ def scopus_record(item):
         abstract=abstract,
         abstract_source=parsed.get("abstract_source") or "",
         paper_url="",
-        document_type=parsed.get("document_type") or "",
+        document_type=doc_type,
         scopus_id=parsed.get("scopus_id") or "",
+        is_retracted=sig_retracted,
+        update_status="retracted" if sig_retracted else sig_status,
+        post_pub_updates=[],
     )
 
 
@@ -222,7 +243,8 @@ def add(pool, journal, item, channel, indexed=""):
     if not key:
         return
     dest = pool.setdefault(key, dict(record_id=key, doi=doi, journal_id=journal["id"], journal=journal["title"],
-                                     channels=[], indexed_queries=[], scopus_queries=[], springer_queries=[], keywords=[], matches=[]))
+                                     channels=[], indexed_queries=[], scopus_queries=[], springer_queries=[], keywords=[], matches=[],
+                                     is_retracted=False, update_status="", post_pub_updates=[]))
     if dest["journal_id"] != journal["id"]:
         raise ValueError("Conflicting journal identity for " + key)
     if doi:
@@ -249,8 +271,10 @@ def add(pool, journal, item, channel, indexed=""):
     for kw in row.get("keywords") or []:
         if kw not in dest["keywords"]:
             dest["keywords"].append(kw)
+    elsevier.merge_post_pub_record(dest, row)
     for k, v in row.items():
-        if k not in ("doi", "abstract_source", "print_date_source", "scopus_id", "authors", "keywords", "is_oa") and v and not dest.get(k):
+        if k not in ("doi", "abstract_source", "print_date_source", "scopus_id", "authors", "keywords", "is_oa",
+                     "is_retracted", "update_status", "post_pub_updates") and v and not dest.get(k):
             dest[k] = v
 
 
@@ -346,23 +370,51 @@ def query_pages(cache, endpoint, params, stat, offline, max_pages, consumer, ref
     h = hashlib.sha256(base.encode()).hexdigest()
     directory = cache / h
     manifest = directory / "manifest.json"
-    stat["query"] = base
-    previous = load(manifest) if manifest.is_file() else None
     ttl_days = _stage1_ttl_days(stat)
-    age = None
-    if previous and previous.get("retrieved_at"):
-        try:
-            stamp = datetime.datetime.fromisoformat(str(previous["retrieved_at"]).replace("Z", "+00:00"))
-            if stamp.tzinfo is None:
-                stamp = stamp.replace(tzinfo=datetime.timezone.utc)
-            age = datetime.datetime.now(datetime.timezone.utc) - stamp
-        except ValueError:
-            age = None
-    is_valid_cache = bool(
-        previous
-        and previous.get("status") == "complete"
-        and (ttl_days is None or (age is not None and age < datetime.timedelta(days=ttl_days)))
-    )
+
+    def _manifest_usable(mpath):
+        if not mpath.is_file():
+            return None, False
+        prev = load(mpath)
+        if offline:
+            return prev, True
+        if refresh:
+            return prev, False
+        age_val = None
+        if prev and prev.get("retrieved_at"):
+            try:
+                stamp = datetime.datetime.fromisoformat(str(prev["retrieved_at"]).replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+                age_val = datetime.datetime.now(datetime.timezone.utc) - stamp
+            except ValueError:
+                age_val = None
+        valid = bool(
+            prev
+            and prev.get("status") == "complete"
+            and (ttl_days is None or (age_val is not None and age_val < datetime.timedelta(days=ttl_days)))
+        )
+        return prev, valid
+
+    previous, is_valid_cache = _manifest_usable(manifest)
+    if (previous is None or not is_valid_cache) and not refresh and stat.get("source") in (
+        "Crossref pub-date",
+        "Crossref print-pub-date",
+        "OpenAlex bibliography",
+    ):
+        legacy_params = dict(params)
+        legacy_params["select"] = LEGACY_OA_FIELDS if oa else LEGACY_CR_FIELDS
+        legacy_base = endpoint + "?" + urlencode(legacy_params)
+        legacy_dir = cache / hashlib.sha256(legacy_base.encode()).hexdigest()
+        leg_prev, leg_valid = _manifest_usable(legacy_dir / "manifest.json")
+        if leg_prev and leg_valid:
+            directory = legacy_dir
+            manifest = legacy_dir / "manifest.json"
+            previous = leg_prev
+            is_valid_cache = True
+            base = legacy_base
+
+    stat["query"] = base
     if previous and (offline or (not refresh and is_valid_cache)):
         stat.update(previous)
         for page in previous["pages"]:
@@ -715,14 +767,16 @@ def main():
             candidates = [row for row in pool.values() if screen(row, patterns, years)]
         for row in pool.values():
             for field in ("volume", "issue", "pages_or_number", "print_date", "published_date", "online_date",
-                          "openalex_year", "abstract", "abstract_source", "paper_url", "open_access_url", "title"):
+                          "openalex_year", "abstract", "abstract_source", "paper_url", "open_access_url", "title", "update_status"):
                 row.setdefault(field, "")
             row.setdefault("authors", [])
+            row.setdefault("post_pub_updates", [])
+            row.setdefault("is_retracted", False)
         candidates.sort(key=lambda r: (r["journal_id"], r["title"], r["record_id"]))
         jsonl(args.out / "bibliography.jsonl", pool.values())
         jsonl(args.out / "candidate_papers.jsonl", candidates)
         csvfile(args.out / "candidate_papers.csv", ["record_id", "journal", "title", "doi", "authors", "year_status", "year_basis",
-                                                    "channels", "matches", "paper_url"], candidates)
+                                                    "update_status", "is_retracted", "channels", "matches", "paper_url"], candidates)
         csvfile(args.out / "query_summary.csv", ["source", "journal_id", "years", "status", "count", "expected", "query", "retrieved_at", "error"], statuses)
         stats = []
         for j in journals:
@@ -732,13 +786,24 @@ def main():
                               with_abstract=sum(bool(r["abstract"]) for r in members),
                               candidates_with_abstract=sum(bool(r["abstract"]) for r in candidates if r["journal_id"] == j["id"])))
         gaps = sum(st["status"] != "complete" for st in statuses)
+        retracted_cands = sum(1 for r in candidates if r.get("is_retracted"))
+        updated_cands = sum(1 for r in candidates if r.get("update_status") and not r.get("is_retracted"))
+        warnings = ["{} source queries require follow-up.".format(gaps)] if gaps else []
+        if retracted_cands or updated_cands:
+            warnings.append(
+                "候选中发现 {} 篇撤稿条目与 {} 篇勘误/关注条目，导出前建议复核其出版后状态。".format(
+                    retracted_cands, updated_cands
+                )
+            )
         manifest_obj = dict(
             topic=plan["topic"], years=years, journals=plan["journals"],
             started_at=started, finished_at=now(),
             mode="pilot-replay" if args.pilot_dir else "offline-cache" if args.offline else "online",
             snapshot_root=str(args.pilot_dir.resolve() if args.pilot_dir else args.cache),
-            records=len(pool), candidates=len(candidates), journal_stats=stats, query_statuses=statuses,
-            warnings=["{} source queries require follow-up.".format(gaps)] if gaps else [],
+            records=len(pool), candidates=len(candidates),
+            retracted_candidates=retracted_cands, updated_candidates=updated_cands,
+            journal_stats=stats, query_statuses=statuses,
+            warnings=warnings,
         )
         if el_client is not None:
             manifest_obj["elsevier_quota"] = el_client.summary()

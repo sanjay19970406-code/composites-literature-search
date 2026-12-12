@@ -12,6 +12,7 @@ Security guarantees:
 """
 
 import argparse
+import concurrent.futures
 import datetime
 import hashlib
 import json
@@ -27,13 +28,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-SKILL_VERSION = "3.2.1"
+SKILL_VERSION = "3.3.0"
 CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
 DEFAULT_MAX_CALLS = 600
 DEFAULT_RESERVE = 2000
 DEFAULT_SCOPUS_MAX_RESULTS = 200
 DEFAULT_PACING_SECONDS = 0.26
 TTL_DAYS = 7
+UPDATE_CHECK_TTL_DAYS = 1
 
 ALLOWED_ELSEVIER_PREFIXES = (
     "https://api.elsevier.com/content/search/scopus",
@@ -513,6 +515,466 @@ def parse_scopus_entry(entry):
         "document_type": str(entry.get("subtypeDescription") or "").strip(),
         "scopus_id": str(entry.get("dc:identifier") or "").strip(),
     }
+
+
+UPDATE_STATUS_RANK = {
+    "": 0,
+    "corrected": 1,
+    "expression_of_concern": 2,
+    "retraction_notice": 3,
+    "retracted": 4,
+}
+
+
+def _date_parts_to_str(date_obj):
+    if not isinstance(date_obj, dict):
+        return ""
+    parts = next(iter(date_obj.get("date-parts") or []), [])
+    return "-".join(str(v).zfill(2) for v in parts if v is not None)
+
+
+def classify_update_type(raw_type, label=""):
+    """Normalize raw Crossref/Crossmark update type strings into standard categories."""
+    combined = "{} {}".format(str(raw_type or ""), str(label or "")).strip().lower().replace("_", " ").replace("-", " ")
+    if not combined:
+        return ""
+    tokens = combined.split()
+    if any(tok in ("retraction", "removal", "withdrawal") for tok in tokens) or "retract" in combined or "withdraw" in combined:
+        return "retraction"
+    if "expression of concern" in combined or "concern" in tokens:
+        return "expression_of_concern"
+    if any(tok in ("correction", "erratum", "corrigendum", "addendum", "clarification") for tok in tokens):
+        return "correction"
+    return "correction"
+
+
+def detect_title_update_signal(title, doc_type=""):
+    """Inspect a record title and document type for retraction, concern, or correction markers."""
+    text = " ".join(str(title or "").split())
+    if text:
+        if re.search(r"(?i)(?:^|\b)(?:RETRACTED\s*[:\-\]]|RETRACTED\s+ARTICLE\b|\[RETRACTED\]|\(RETRACTED\)|ARTICLE\s+WITHDRAWN\b|WITHDRAWN\s*:)", text):
+            return "retracted", True
+        if re.search(r"(?i)^(?:Retraction\s+notice\b|Retraction\s+of\b|Retraction\s+to\b|Retraction\s*:|Withdrawal\s+notice\b)", text):
+            return "retraction_notice", False
+        if re.search(r"(?i)(?:^|\b)Expression\s+of\s+Concern\b", text):
+            return "expression_of_concern", False
+        if re.search(r"(?i)^(?:Erratum|Corrigendum|Publisher['’]?s?\s+Correction|Author\s+Correction)\s*[:\b]", text):
+            return "corrected", False
+    dt_low = str(doc_type or "").strip().lower()
+    if dt_low in ("erratum", "correction", "corrigendum"):
+        return "corrected", False
+    return "", False
+
+
+def extract_crossref_update_info(item):
+    """Extract normalized update notices, retraction boolean, and severity status from Crossref metadata."""
+    if not isinstance(item, dict):
+        return {"is_retracted": False, "update_status": "", "post_pub_updates": []}
+    raw_title = item.get("title")
+    if isinstance(raw_title, list):
+        title = " ".join(str(next(iter(raw_title), "") or "").split())
+    else:
+        title = " ".join(str(raw_title or "").split())
+    doc_type = str(item.get("type") or "").strip()
+
+    notices = []
+    seen = set()
+
+    def _add_notice(notice_doi, raw_type, label="", source="", date_str="", direction="updated_by", notice_title=""):
+        ndoi = normalize_doi(notice_doi)
+        ctype = classify_update_type(raw_type, label) or "correction"
+        key = (ndoi, ctype, direction, str(source or "").lower())
+        if not ndoi or key in seen:
+            return
+        seen.add(key)
+        rec = {
+            "notice_doi": ndoi,
+            "type": ctype,
+            "label": str(label or raw_type or ctype).strip(),
+            "source": str(source or "").strip(),
+            "date": str(date_str or "").strip(),
+            "direction": direction,
+        }
+        if notice_title:
+            rec["notice_title"] = " ".join(str(notice_title).split())
+        notices.append(rec)
+
+    for direction, field in (("updated_by", "updated-by"), ("updates_target", "update-to")):
+        raw_list = item.get(field)
+        if isinstance(raw_list, dict):
+            raw_list = [raw_list]
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if not isinstance(entry, dict):
+                    continue
+                _add_notice(
+                    entry.get("DOI") or entry.get("doi") or "",
+                    entry.get("type") or "",
+                    label=entry.get("label") or "",
+                    source=entry.get("source") or "crossref",
+                    date_str=_date_parts_to_str(entry.get("updated")),
+                    direction=direction,
+                )
+
+    relation = item.get("relation")
+    if isinstance(relation, dict):
+        rel_map = (
+            ("is-retracted-by", "retraction", "updated_by"),
+            ("is-updated-by", "correction", "updated_by"),
+            ("retracts", "retraction", "updates_target"),
+            ("updates", "correction", "updates_target"),
+        )
+        for rkey, default_type, direction in rel_map:
+            rel_entries = relation.get(rkey)
+            if isinstance(rel_entries, dict):
+                rel_entries = [rel_entries]
+            if isinstance(rel_entries, list):
+                for entry in rel_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    id_type = str(entry.get("id-type") or "").strip().lower()
+                    if id_type in ("", "doi"):
+                        _add_notice(
+                            entry.get("id") or "",
+                            default_type,
+                            label=rkey,
+                            source="crossref-relation",
+                            direction=direction,
+                        )
+
+    title_sig, title_retracted = detect_title_update_signal(title, doc_type=doc_type)
+    has_updated_retraction = any(n["direction"] == "updated_by" and n["type"] == "retraction" for n in notices)
+    has_updated_concern = any(n["direction"] == "updated_by" and n["type"] == "expression_of_concern" for n in notices)
+    has_target_retraction = any(n["direction"] == "updates_target" and n["type"] == "retraction" for n in notices)
+    has_correction = any(n["type"] == "correction" for n in notices)
+
+    is_retracted = bool(title_retracted or has_updated_retraction)
+    status = ""
+    if is_retracted:
+        status = "retracted"
+    elif title_sig == "retraction_notice" or has_target_retraction:
+        status = "retraction_notice"
+    elif has_updated_concern or title_sig == "expression_of_concern":
+        status = "expression_of_concern"
+    elif has_correction or title_sig == "corrected":
+        status = "corrected"
+
+    return {"is_retracted": is_retracted, "update_status": status, "post_pub_updates": notices}
+
+
+def merge_post_pub_record(dest, row):
+    """Merge retraction/correction status and override stale cached titles if newer title carries a flag."""
+    if not isinstance(dest, dict) or not isinstance(row, dict):
+        return
+    if row.get("is_retracted"):
+        dest["is_retracted"] = True
+    cur_status = str(dest.get("update_status") or "")
+    new_status = str(row.get("update_status") or "")
+    if UPDATE_STATUS_RANK.get(new_status, 0) > UPDATE_STATUS_RANK.get(cur_status, 0):
+        dest["update_status"] = new_status
+    elif "update_status" not in dest:
+        dest["update_status"] = cur_status
+    if "is_retracted" not in dest:
+        dest["is_retracted"] = False
+
+    existing = dest.setdefault("post_pub_updates", [])
+    seen = {
+        (
+            normalize_doi(n.get("notice_doi") or ""),
+            str(n.get("type") or ""),
+            str(n.get("direction") or ""),
+            str(n.get("source") or "").lower(),
+        )
+        for n in existing if isinstance(n, dict)
+    }
+    for n in row.get("post_pub_updates") or []:
+        if not isinstance(n, dict):
+            continue
+        k = (
+            normalize_doi(n.get("notice_doi") or ""),
+            str(n.get("type") or ""),
+            str(n.get("direction") or ""),
+            str(n.get("source") or "").lower(),
+        )
+        if k not in seen:
+            seen.add(k)
+            existing.append(n)
+
+    new_title = str(row.get("title") or "").strip()
+    cur_title = str(dest.get("title") or "").strip()
+    if new_title and detect_title_update_signal(new_title)[0] and not detect_title_update_signal(cur_title)[0]:
+        dest["title"] = new_title
+
+
+def _validate_public_update_url(url):
+    parts = urllib.parse.urlsplit(str(url or ""))
+    host = (parts.hostname or "").lower()
+    if parts.scheme.lower() != "https":
+        raise ValueError("Blocked non-HTTPS public update check URL: " + str(parts.scheme))
+    if host not in ("api.crossref.org", "api.openalex.org"):
+        raise ValueError("Blocked non-allowlisted update check host: " + host)
+    if not parts.path.startswith("/works"):
+        raise ValueError("Blocked non-works path on public update endpoint: " + parts.path)
+    return True
+
+
+class _PublicUpdateNoRedirectAuthHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization if redirecting and abort redirects leaving Crossref/OpenAlex works endpoints."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, str(newurl or ""))
+        try:
+            _validate_public_update_url(resolved)
+        except ValueError:
+            for hdr_map in (getattr(req, "headers", {}), getattr(req, "unredirected_hdrs", {})):
+                for k in list(hdr_map.keys()):
+                    if k.lower() == "authorization":
+                        hdr_map.pop(k, None)
+            raise urllib.error.HTTPError(
+                resolved,
+                code,
+                "Blocked cross-host redirect on public update check",
+                headers,
+                fp,
+            )
+        old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+        new_host = (urllib.parse.urlsplit(resolved).hostname or "").lower()
+        if new_host != old_host:
+            for hdr_map in (getattr(req, "headers", {}), getattr(req, "unredirected_hdrs", {})):
+                for k in list(hdr_map.keys()):
+                    if k.lower() == "authorization":
+                        hdr_map.pop(k, None)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _fetch_public_json(url, headers=None, env_path=None):
+    _validate_public_update_url(url)
+    hdrs = {"Accept": "application/json", "User-Agent": "composites-literature-search/3.3"}
+    if headers:
+        hdrs.update(headers)
+    opener = urllib.request.build_opener(_PublicUpdateNoRedirectAuthHandler()) if urllib.request.urlopen is _ORIG_URLOPEN else None
+    for attempt in range(2):
+        req = urllib.request.Request(url, headers=hdrs, method="GET")
+        try:
+            if opener is not None:
+                with opener.open(req, timeout=20) as resp:
+                    return getattr(resp, "status", 200), json.loads(resp.read().decode("utf-8", errors="replace"))
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return getattr(resp, "status", 200), json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt == 0:
+                time.sleep(1.0)
+                continue
+            return exc.code, {"_http_error": exc.code, "error": sanitize_text("HTTP {} {}".format(exc.code, getattr(exc, "reason", "")), env_path)}
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            if attempt == 0 and not isinstance(exc, ValueError):
+                time.sleep(0.8)
+                continue
+            return 0, {"_http_error": 0, "error": sanitize_text(str(exc), env_path)}
+    return 0, {"_http_error": 0, "error": "Request retries exhausted"}
+
+
+def check_doi_post_pub_updates(doi, cache_dir=None, refresh=False, offline=False, env_path=None):
+    """Verify post-publication retraction, concern, and erratum status via bidirectional Crossref + OpenAlex lookups."""
+    norm = normalize_doi(doi)
+    empty = {
+        "doi": norm,
+        "is_retracted": False,
+        "has_concern": False,
+        "has_correction": False,
+        "is_update_notice": False,
+        "update_status": "",
+        "latest_title": "",
+        "notices": [],
+        "sources_checked": [],
+        "errors": [],
+        "checked_at": "",
+    }
+    if not norm.startswith("10."):
+        return empty
+
+    cache_path = (Path(cache_dir) / "updates" / (sanitize_doi(norm) + ".json")) if cache_dir else None
+    if cache_path and cache_path.is_file() and (offline or not refresh):
+        try:
+            cached = _load_json(cache_path)
+            if isinstance(cached, dict) and (offline or _is_fresh(cached.get("checked_at"), UPDATE_CHECK_TTL_DAYS)):
+                return cached
+        except (OSError, ValueError):
+            pass
+
+    if offline:
+        return empty
+
+    encoded_doi = urllib.parse.quote(norm, safe="")
+    merged_notices = []
+    seen_notices = set()
+    sources_checked = []
+    errors = []
+    latest_titles = []
+    oa_retracted = False
+
+    def _push_notice(rec):
+        key = (
+            normalize_doi(rec.get("notice_doi") or ""),
+            str(rec.get("type") or ""),
+            str(rec.get("direction") or ""),
+            str(rec.get("source") or "").lower(),
+        )
+        if rec.get("notice_doi") and key not in seen_notices:
+            seen_notices.add(key)
+            merged_notices.append(rec)
+
+    # 1. Direct Crossref lookup (/works/{doi})
+    cr_code, cr_data = _fetch_public_json("https://api.crossref.org/works/" + encoded_doi, env_path=env_path)
+    if cr_code == 200 and isinstance(cr_data, dict) and isinstance(cr_data.get("message"), dict):
+        sources_checked.append("crossref_direct")
+        msg = cr_data["message"]
+        t = msg.get("title")
+        cr_title = " ".join(str(next(iter(t), "") if isinstance(t, list) else (t or "")).split())
+        if cr_title:
+            latest_titles.append(cr_title)
+        cr_info = extract_crossref_update_info(msg)
+        for n in cr_info["post_pub_updates"]:
+            _push_notice(n)
+    elif cr_code != 404:
+        errors.append("crossref_direct: " + str((cr_data or {}).get("error") or cr_code))
+
+    # 2. Reverse Crossref lookup (/works?filter=updates:{doi}) for forward-only notices
+    rev_url = (
+        "https://api.crossref.org/works?rows=20&filter=updates:"
+        + encoded_doi
+        + "&select=DOI,title,type,update-to,published,published-online,published-print"
+    )
+    rv_code, rv_data = _fetch_public_json(rev_url, env_path=env_path)
+    if rv_code == 200 and isinstance(rv_data, dict) and isinstance(rv_data.get("message"), dict):
+        sources_checked.append("crossref_reverse")
+        for item in (rv_data["message"].get("items") or []):
+            if not isinstance(item, dict):
+                continue
+            n_doi = normalize_doi(item.get("DOI") or "")
+            raw_nt = item.get("title")
+            n_title = " ".join(str(next(iter(raw_nt), "") if isinstance(raw_nt, list) else (raw_nt or "")).split())
+            fallback_date = (
+                _date_parts_to_str(item.get("published-online"))
+                or _date_parts_to_str(item.get("published-print"))
+                or _date_parts_to_str(item.get("published"))
+            )
+            upd_list = item.get("update-to") or []
+            if isinstance(upd_list, dict):
+                upd_list = [upd_list]
+            matched_entries = [u for u in upd_list if isinstance(u, dict) and normalize_doi(u.get("DOI")) == norm]
+            for u in matched_entries:
+                ctype = classify_update_type(u.get("type") or "", u.get("label") or "") or "correction"
+                _push_notice({
+                    "notice_doi": n_doi,
+                    "notice_title": n_title,
+                    "type": ctype,
+                    "label": str(u.get("label") or u.get("type") or ctype).strip(),
+                    "source": str(u.get("source") or "crossref-reverse").strip(),
+                    "date": _date_parts_to_str(u.get("updated")) or fallback_date,
+                    "direction": "updated_by_reverse",
+                })
+    elif rv_code != 404:
+        errors.append("crossref_reverse: " + str((rv_data or {}).get("error") or rv_code))
+
+    # 3. Free OpenAlex singleton lookup
+    oa_url = "https://api.openalex.org/works/https://doi.org/" + encoded_doi + "?select=id,doi,display_name,is_retracted,type"
+    oa_hdrs = {}
+    oa_key = os.environ.get("OPENALEX_API_KEY") or get_openalex_key(env_path)
+    if oa_key:
+        oa_hdrs["Authorization"] = "Bearer " + oa_key
+    oa_code, oa_data = _fetch_public_json(oa_url, headers=oa_hdrs, env_path=env_path)
+    if oa_code == 200 and isinstance(oa_data, dict):
+        sources_checked.append("openalex_singleton")
+        if oa_data.get("display_name"):
+            latest_titles.append(" ".join(str(oa_data["display_name"]).split()))
+        if oa_data.get("is_retracted") is True:
+            oa_retracted = True
+    elif oa_code != 404:
+        errors.append("openalex_singleton: " + str((oa_data or {}).get("error") or oa_code))
+
+    chosen_title = ""
+    for cand_t in latest_titles:
+        if detect_title_update_signal(cand_t)[0]:
+            chosen_title = cand_t
+            break
+    if not chosen_title and latest_titles:
+        chosen_title = latest_titles[0]
+
+    sig_status, sig_retracted = detect_title_update_signal(chosen_title)
+    has_ret_notice = any(n["direction"] in ("updated_by", "updated_by_reverse") and n["type"] == "retraction" for n in merged_notices)
+    has_concern = any(n["direction"] in ("updated_by", "updated_by_reverse") and n["type"] == "expression_of_concern" for n in merged_notices) or (sig_status == "expression_of_concern")
+    has_correction = any(n["direction"] in ("updated_by", "updated_by_reverse") and n["type"] == "correction" for n in merged_notices) or (sig_status == "corrected")
+    is_update_notice = bool(sig_status == "retraction_notice" or any(n["direction"] == "updates_target" and n["type"] == "retraction" for n in merged_notices))
+    is_retracted = bool(oa_retracted or sig_retracted or has_ret_notice)
+
+    status = ""
+    if is_retracted:
+        status = "retracted"
+    elif is_update_notice:
+        status = "retraction_notice"
+    elif has_concern:
+        status = "expression_of_concern"
+    elif has_correction:
+        status = "corrected"
+
+    result = {
+        "doi": norm,
+        "is_retracted": is_retracted,
+        "has_concern": has_concern,
+        "has_correction": has_correction,
+        "is_update_notice": is_update_notice,
+        "update_status": status,
+        "latest_title": chosen_title,
+        "notices": merged_notices,
+        "sources_checked": sources_checked,
+        "errors": errors,
+        "checked_at": _now_utc_iso(),
+    }
+    if cache_path and sources_checked:
+        try:
+            _save_json(cache_path, result)
+        except OSError:
+            pass
+    return result
+
+
+def check_dois_post_pub_updates(dois, cache_dir=None, refresh=False, offline=False, max_workers=4, env_path=None):
+    """Concurrently verify post-publication retraction/concern/erratum status across a DOI list."""
+    clean_dois = []
+    seen = set()
+    for d in dois:
+        nd = normalize_doi(d)
+        if nd.startswith("10.") and nd not in seen:
+            seen.add(nd)
+            clean_dois.append(nd)
+    if not clean_dois:
+        return {}
+    workers = min(int(max_workers), len(clean_dois))
+    out = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(check_doi_post_pub_updates, d, cache_dir=cache_dir, refresh=refresh, offline=offline, env_path=env_path): d
+            for d in clean_dois
+        }
+        for fut, d in future_map.items():
+            try:
+                out[d] = fut.result()
+            except Exception as exc:
+                out[d] = {
+                    "doi": d,
+                    "is_retracted": False,
+                    "has_concern": False,
+                    "has_correction": False,
+                    "is_update_notice": False,
+                    "update_status": "",
+                    "latest_title": "",
+                    "notices": [],
+                    "sources_checked": [],
+                    "errors": [sanitize_text(str(exc), env_path)],
+                    "checked_at": "",
+                }
+    return {d: out[d] for d in clean_dois if d in out}
 
 
 def _article_cache_reusable(path, offline=False, refresh=False):
@@ -1787,6 +2249,15 @@ def _cmd_digest(args):
     sp_client = pub.SpringerClient(cache_dir, offline=True)
     wi_client = pub.WileyTDMClient(cache_dir, offline=True)
 
+    upd_map = {}
+    if not getattr(args, "skip_update_check", False):
+        upd_map = check_dois_post_pub_updates(
+            dois,
+            cache_dir=cache_dir,
+            refresh=bool(getattr(args, "refresh_updates", False)),
+            offline=bool(getattr(args, "offline", False)),
+        )
+
     terms = []
     if args.keywords:
         terms.extend(k.strip() for k in args.keywords.split(",") if k.strip())
@@ -1808,6 +2279,7 @@ def _cmd_digest(args):
     for d in dois:
         slug = sanitize_doi(d)
         cand = cand_map.get(d) or {}
+        entry_obj = None
 
         if d.startswith("10.1016/"):
             raw = None
@@ -1823,7 +2295,7 @@ def _cmd_digest(args):
                 if not parsed.get("_cache_marker"):
                     orig = " ".join((parsed.get("originalText") or "").split())
                     snips = _extract_snippets_from_text(orig[: int(len(orig) * 0.78)], kw_re) if len(orig) > 400 else []
-                    entries.append({
+                    entry_obj = {
                         "doi": parsed.get("doi") or d,
                         "source_format": "ELSEVIER_" + view,
                         "view": view,
@@ -1837,17 +2309,16 @@ def _cmd_digest(args):
                         "abstract": parsed.get("abstract") or cand.get("abstract") or "",
                         "orig_len": parsed.get("orig_len") or 0,
                         "body_snippets": snips,
-                    })
-                    continue
+                    }
 
-        if pub.is_springer_doi(d):
+        if entry_obj is None and pub.is_springer_doi(d):
             jp = sp_client.oa_jats_dir / (slug + "__JATS.json")
             if jp.is_file():
                 jdata = _load_json(jp)
                 if not jdata.get("_cache_marker"):
                     body_txt = " ".join((jdata.get("body_text") or "").split())
                     snips = _extract_snippets_from_text(body_txt, kw_re)
-                    entries.append({
+                    entry_obj = {
                         "doi": jdata.get("doi") or d,
                         "source_format": "SPRINGER_JATS",
                         "view": "JATS",
@@ -1863,16 +2334,15 @@ def _cmd_digest(args):
                         "formulas_count": len(jdata.get("formulas") or []),
                         "ref_count": jdata.get("ref_count") or len(jdata.get("references") or []),
                         "body_snippets": snips,
-                    })
-                    continue
+                    }
 
-        if pub.is_wiley_doi(d):
+        if entry_obj is None and pub.is_wiley_doi(d):
             pp = wi_client.pdf_dir / (slug + ".pdf")
             if pp.is_file():
                 mp = wi_client.meta_dir / (slug + ".json")
                 wmeta = _load_json(mp) if mp.is_file() else {}
                 ascii_len, snips = pub.extract_pdf_text_snippets(pp, kw_re=kw_re)
-                entries.append({
+                entry_obj = {
                     "doi": d,
                     "source_format": "WILEY_PDF",
                     "view": "PDF",
@@ -1888,8 +2358,23 @@ def _cmd_digest(args):
                     "pdf_bytes": pp.stat().st_size,
                     "orig_len": ascii_len,
                     "body_snippets": snips,
-                })
-                continue
+                }
+
+        if entry_obj is not None:
+            upd = upd_map.get(d) or {}
+            entry_obj["is_retracted"] = bool(cand.get("is_retracted") or upd.get("is_retracted"))
+            entry_obj["update_status"] = upd.get("update_status") or cand.get("update_status") or ""
+            if UPDATE_STATUS_RANK.get(cand.get("update_status") or "", 0) > UPDATE_STATUS_RANK.get(entry_obj["update_status"], 0):
+                entry_obj["update_status"] = cand.get("update_status") or ""
+            entry_obj["post_pub_updates"] = upd.get("notices") or cand.get("post_pub_updates") or []
+            if upd.get("latest_title") and detect_title_update_signal(upd["latest_title"])[0] and not detect_title_update_signal(entry_obj["title"])[0]:
+                entry_obj["title"] = upd["latest_title"]
+            entries.append(entry_obj)
+
+    retracted_count = sum(1 for e in entries if e.get("is_retracted"))
+    concern_count = sum(1 for e in entries if e.get("update_status") == "expression_of_concern")
+    corrected_count = sum(1 for e in entries if e.get("update_status") == "corrected")
+    flagged_dois = [e["doi"] for e in entries if e.get("is_retracted") or e.get("update_status")]
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1903,6 +2388,12 @@ def _cmd_digest(args):
                 e.get("source_format") or e.get("view"), e["orig_len"]
             ))
             lines.append("TITLE: " + e["title"])
+            if e.get("update_status") or e.get("is_retracted"):
+                lines.append("POST_PUB_ALERT: status={} is_retracted={} notices={}".format(
+                    e.get("update_status") or "flagged",
+                    e.get("is_retracted"),
+                    json.dumps(e.get("post_pub_updates") or [], ensure_ascii=False),
+                ))
             lines.append("ABS: " + e["abstract"])
             if e.get("pdf_path"):
                 lines.append("PDF_PATH: {} ({} bytes)".format(e["pdf_path"], e.get("pdf_bytes", 0)))
@@ -1912,7 +2403,15 @@ def _cmd_digest(args):
                     lines.append("  * " + s)
             lines.append("")
         out_path.write_text("\n".join(lines), encoding="utf-8")
-    print(json.dumps({"cache_dir": str(cache_dir), "digested": len(entries), "out": str(out_path)}, ensure_ascii=False))
+    print(json.dumps({
+        "cache_dir": str(cache_dir),
+        "digested": len(entries),
+        "out": str(out_path),
+        "retracted_count": retracted_count,
+        "concern_count": concern_count,
+        "corrected_count": corrected_count,
+        "flagged_dois": flagged_dois,
+    }, ensure_ascii=False))
     return 0
 
 
@@ -1958,7 +2457,7 @@ def _cmd_backfill_scopus(args):
 
     csv_path = run_dir / "candidate_papers.csv"
     if csv_path.is_file():
-        fields = ["record_id", "journal", "title", "doi", "authors", "year_status", "year_basis", "channels", "matches", "paper_url"]
+        fields = ["record_id", "journal", "title", "doi", "authors", "year_status", "year_basis", "update_status", "is_retracted", "channels", "matches", "paper_url"]
         sio = io.StringIO()
         writer = csv.DictWriter(sio, fields, extrasaction="ignore")
         writer.writeheader()
@@ -1997,6 +2496,72 @@ def _cmd_backfill_scopus(args):
         "springer_summary": sp_client.summary() if sp_client else None,
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_check_updates(args):
+    import csv
+    import io
+
+    fallback_p = args.run_dir.resolve().parent if getattr(args, "run_dir", None) else None
+    cache_dir = resolve_cache_dir(getattr(args, "cache", None), fallback_parent=fallback_p, require_configured=False)
+    dois = _load_dois_args(args, prefixes=None)
+    upd_map = check_dois_post_pub_updates(
+        dois,
+        cache_dir=cache_dir,
+        refresh=bool(getattr(args, "refresh", False)),
+        offline=bool(getattr(args, "offline", False)),
+    )
+    results = [upd_map[d] for d in dois if d in upd_map]
+    applied = 0
+
+    if getattr(args, "apply_to_run_dir", False) and getattr(args, "run_dir", None):
+        run_dir = Path(args.run_dir).resolve()
+        cand_path = run_dir / "candidate_papers.jsonl"
+        if not cand_path.is_file():
+            raise ValueError("Missing candidate_papers.jsonl in run_dir: " + str(run_dir))
+        rows = [json.loads(line) for line in cand_path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        for row in rows:
+            d = normalize_doi(row.get("doi") or row.get("record_id"))
+            u = upd_map.get(d)
+            if not u:
+                continue
+            merge_post_pub_record(row, {
+                "title": u.get("latest_title") or "",
+                "is_retracted": u.get("is_retracted", False),
+                "update_status": u.get("update_status") or "",
+                "post_pub_updates": u.get("notices") or [],
+            })
+            applied += 1
+        _atomic_write(cand_path, ("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else "")).encode("utf-8"))
+        csv_path = run_dir / "candidate_papers.csv"
+        if csv_path.is_file():
+            fields = ["record_id", "journal", "title", "doi", "authors", "year_status", "year_basis", "update_status", "is_retracted", "channels", "matches", "paper_url"]
+            sio = io.StringIO()
+            writer = csv.DictWriter(sio, fields, extrasaction="ignore")
+            writer.writeheader()
+            for r in rows:
+                writer.writerow({k: json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v for k, v in r.items()})
+            _atomic_write(csv_path, ("\ufeff" + sio.getvalue()).encode("utf-8"))
+
+    retracted_count = sum(1 for r in results if r.get("is_retracted"))
+    concern_count = sum(1 for r in results if r.get("has_concern"))
+    correction_count = sum(1 for r in results if r.get("has_correction"))
+    flagged_dois = [r["doi"] for r in results if r.get("is_retracted") or r.get("update_status")]
+
+    payload = {
+        "cache_dir": str(cache_dir) if cache_dir else None,
+        "checked": len(results),
+        "retracted_count": retracted_count,
+        "concern_count": concern_count,
+        "correction_count": correction_count,
+        "flagged_dois": flagged_dois,
+        "applied_to_run_dir": applied,
+        "results": results,
+    }
+    if getattr(args, "out", None):
+        _save_json(Path(args.out), payload)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2059,7 +2624,20 @@ def main():
     dg.add_argument("--dois-file", type=Path)
     dg.add_argument("--plan", type=Path)
     dg.add_argument("--keywords")
+    dg.add_argument("--offline", action="store_true")
+    dg.add_argument("--skip-update-check", action="store_true")
+    dg.add_argument("--refresh-updates", action="store_true")
     dg.add_argument("--out", required=True, type=Path)
+
+    cu = sub.add_parser("check-updates", help="Bidirectional Crossref/OpenAlex verification of post-publication retractions, concerns, and errata")
+    cu.add_argument("--cache", type=Path, default=None)
+    cu.add_argument("--run-dir", type=Path)
+    cu.add_argument("--dois")
+    cu.add_argument("--dois-file", type=Path)
+    cu.add_argument("--refresh", action="store_true")
+    cu.add_argument("--offline", action="store_true")
+    cu.add_argument("--apply-to-run-dir", action="store_true")
+    cu.add_argument("--out", type=Path, default=None)
 
     for bs_name in ("backfill-scopus", "backfill-abstracts"):
         bs = sub.add_parser(bs_name, help="Backfill candidate abstracts via Springer Meta, Scopus COMPLETE, and ScienceDirect")
@@ -2096,6 +2674,8 @@ def main():
             return _cmd_fetch(args, "FULL")
         if args.cmd == "digest":
             return _cmd_digest(args)
+        if args.cmd == "check-updates":
+            return _cmd_check_updates(args)
         if args.cmd in ("backfill-scopus", "backfill-abstracts"):
             return _cmd_backfill_scopus(args)
         if args.cmd == "verify-no-leak":

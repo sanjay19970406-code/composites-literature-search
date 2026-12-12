@@ -4,13 +4,14 @@
 
 在保留纯公开库模式（`Crossref + OpenAlex`）的基础上，本技能现已支持 **五大免费科研 API 四级分流检索 + 用户自主指定共享缓存 + 年份分级保鲜 + 旧版升级平滑迁移**，全部脚本仅依赖 Python 3.7+ 标准库。
 
-## 核心能力与新增特性（v3.2.0）
+## 核心能力与新增特性（v3.3.0）
 
 - **多出版商四级检索漏斗**：
   - **第一级（整刊底表普查）**：通过 `Crossref` 与 `OpenAlex` 全量拉取目标期刊底表，不消耗有限额接口配额。
   - **第二级（服务端补充召回）**：同时支持 `Elsevier Scopus COMPLETE`（跨出版商）与 `Springer Meta v2`（Springer / *Nature* 专库，捕获最新网络首发）。
   - **第三级（日更优先批量补摘要）**：先用 24 小时重置的 `SPRINGER_META_API_KEY` 批量补齐 `10.1007/`、`10.1038/` 候选摘要，再用 7 天滚动池 `Scopus COMPLETE`（18 DOI/批）补齐各出版商第三方摘要，最后回退单篇 `ScienceDirect META_ABS`。
   - **第四级（按前缀精准取全文）**：通过 `fetch-full --dois-file SHORTLIST.txt` 按 DOI 前缀自动路由——`10.1016/` 直取 `ScienceDirect FULL` XML、Springer/*Nature* 开放获取条目直取原生 `JATS` XML、`10.1002/` 与 `10.1111/` 等 Wiley 机构订阅条目自动流式下载原版 PDF（带瞬时断流 3 次重试、10 分钟滑窗守卫与校外 `403` 自动熔断），随后通过 `digest` 统一离线拆解正文片段。
+- **双向出版后撤稿与勘误核验（v3.3.0）**：第一/二级采集新增 `is_retracted` 与 Crossref `update-to`/`updated-by`/`relation` 字段追踪（兼容旧版一级缓存哈希，7 天刷新若发现新增撤稿标记立即覆写旧缓存标题与状态）；第四级 `digest` 自动并发对短名单执行免配额双向校验（Crossref 单篇端点 + `filter=updates:<DOI>` 反向勘误/撤稿查询 + OpenAlex `is_retracted` 单篇免费查询），亦可独立调用 `elsevier.py check-updates` 并将结果写回候选表与中文报告警示栏。
 - **用户指定非云同步缓存与年份分级保鲜**：首次使用时由用户自主决定采用跨项目全局共享缓存目录或沿用按项目分开缓存（持久化至 `~/.composites-literature-search.json`）；历史封卷年（`年份 <= 当年 - 2`）抓全后永久复用，`当年 - 1` 保鲜 30 天，`当年` 与关键词检索页保鲜 7 天。
 - **旧版无感升级检测与合并工具**：提供 `elsevier.py migrate-cache` 一键合并此前遗留在各项目目录的 `.literature-cache`，支持检测云盘同步目录与工作区旧版遮蔽副本；若用户希望继续沿用分开缓存策略，可通过 `--dismiss-legacy-check` 关闭后续提示。
 
@@ -91,6 +92,7 @@ TDM_API_TOKEN=你的Wiley_UUID_Token
   python -B scripts/plan.py --profile shear-lag --sent-at 2026-12-03 --out DRAFT.json
   python -B scripts/search.py --plan PLAN.json --out RUN_DIR
   python -B scripts/elsevier.py fetch-full --dois-file SHORTLIST.txt --run-dir RUN_DIR
+  python -B scripts/elsevier.py check-updates --dois-file SHORTLIST.txt --run-dir RUN_DIR --apply-to-run-dir
   python -B scripts/elsevier.py digest --dois-file SHORTLIST.txt --run-dir RUN_DIR --plan PLAN.json --out DIGEST.json
   python -B scripts/elsevier.py verify-no-leak --paths RUN_DIR 你的缓存目录
   ```
