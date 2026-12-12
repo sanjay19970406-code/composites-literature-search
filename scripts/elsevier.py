@@ -1,13 +1,14 @@
-"""Black-box Elsevier API gateway (Scopus Search & ScienceDirect Article Retrieval).
+"""Black-box multi-publisher literature API gateway (Elsevier, Springer Nature, Wiley TDM).
 
 Security guarantees:
-- Secrets (ELSEVIER_API_KEY, optional ELSEVIER_INST_TOKEN, optional OPENALEX_API_KEY)
+- Secrets (ELSEVIER_API_KEY, optional ELSEVIER_INST_TOKEN, optional OPENALEX_API_KEY,
+  TDM_API_TOKEN, SPRINGER_META_API_KEY, SPRINGER_OA_API_KEY)
   are loaded strictly inside Python scripts from os.environ or ~/.env and are NEVER
   accepted via CLI arguments, printed, logged, or written to cache/manifest files.
-- HTTP requests are restricted to an explicit https://api.elsevier.com/content/ allowlist
-  with cross-host redirect blocking so credentials cannot leave Elsevier literature APIs.
-- Per-run call caps and weekly X-RateLimit-Remaining reserve floors pause cleanly with
-  exit code 3 so the user can confirm before continuing or lowering the reserve floor.
+- HTTP requests are restricted to explicit publisher API host allowlists
+  with redirect scrubbing so credentials cannot leave authorized endpoints.
+- Per-run call caps, daily limits, and weekly X-RateLimit-Remaining reserve floors
+  pause cleanly with exit code 3 so the user can confirm before continuing.
 """
 
 import argparse
@@ -16,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -24,6 +26,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+SKILL_VERSION = "3.2.0"
 CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
 DEFAULT_MAX_CALLS = 600
 DEFAULT_RESERVE = 2000
@@ -42,6 +45,10 @@ SECRET_ENV_KEYS = (
     "ELSEVIER_INST_TOKEN",
     "ELSEVIER_INSTTOKEN",
     "OPENALEX_API_KEY",
+    "TDM_API_TOKEN",
+    "SPRINGER_META_API_KEY",
+    "SPRINGER_OA_API_KEY",
+    "SPRINGER_API_KEY",
 )
 
 _ORIG_URLOPEN = urllib.request.urlopen
@@ -118,11 +125,112 @@ def _known_secrets(env_path=None):
     return vals
 
 
+def _user_prefs_path():
+    override = os.environ.get("CLS_USER_CONFIG")
+    return Path(override) if override else (Path.home() / ".composites-literature-search.json")
+
+
+def load_user_prefs(prefs_path=None):
+    """Load non-secret user cache & upgrade preferences from ~/.composites-literature-search.json."""
+    target = Path(prefs_path) if prefs_path else _user_prefs_path()
+    try:
+        if target.is_file():
+            data = json.loads(target.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, PermissionError, ValueError):
+        pass
+    return {}
+
+
+def save_user_prefs(prefs, prefs_path=None):
+    """Atomically persist user cache & upgrade preferences."""
+    target = Path(prefs_path) if prefs_path else _user_prefs_path()
+    _save_json(target, prefs)
+    return target
+
+
+def suggested_non_cloud_cache_dir():
+    """Return an OS-conventional non-cloud local cache path suggestion for first-run prompts."""
+    if sys.platform.startswith("win"):
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return str((base / "composites-literature-search" / "cache").resolve())
+    if sys.platform == "darwin":
+        return str((Path.home() / "Library" / "Caches" / "composites-literature-search").resolve())
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return str((base / "composites-literature-search").resolve())
+
+
+def _is_cloud_synced_path(path):
+    parts_lower = [p.lower() for p in Path(path).parts]
+    markers = ("onedrive", "iclouddrive", "mobile documents", "dropbox", "nutstore", "坚果云", "baidusyncdisk")
+    return any(any(m in part for m in markers) for part in parts_lower)
+
+
+def _read_config_key(key_name, env_path=None):
+    """Read a non-secret configuration key (e.g., LITERATURE_CACHE_DIR) from os.environ or ~/.env."""
+    val = (os.environ.get(key_name) or "").strip()
+    if val:
+        return val
+    target = Path(env_path) if env_path else _default_env_path()
+    try:
+        if target.is_file():
+            for raw_line in target.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() != key_name:
+                    continue
+                v = v.strip()
+                if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+                    v = v[1:-1]
+                if v:
+                    return v
+    except (OSError, PermissionError):
+        pass
+    return ""
+
+
+def resolve_cache_dir(
+    explicit_cache=None,
+    fallback_parent=None,
+    env_path=None,
+    prefs_path=None,
+    require_configured=False,
+):
+    """Resolve user-configured shared cache path; never silently guess a personal drive."""
+    if explicit_cache is not None and str(explicit_cache).strip():
+        return Path(explicit_cache).expanduser().resolve()
+    configured = _read_config_key("LITERATURE_CACHE_DIR", env_path=env_path)
+    if configured:
+        return Path(configured).expanduser().resolve()
+    prefs = load_user_prefs(prefs_path=prefs_path)
+    if prefs.get("cache_configured") is True:
+        mode = prefs.get("cache_mode") or "global"
+        if mode == "global" and prefs.get("cache_dir"):
+            return Path(prefs["cache_dir"]).expanduser().resolve()
+        if mode == "per_project":
+            base = Path(fallback_parent).resolve() if fallback_parent else Path.cwd().resolve()
+            return (base / ".literature-cache").resolve()
+    if require_configured:
+        raise ValueError(
+            "CACHE_UNCONFIGURED: 尚未配置文献缓存存放目录。首次使用请先询问用户希望将全局共享缓存保存在哪个非云同步本地目录（推荐参考 {}），或确认沿用按项目分开缓存；随后运行 elsevier.py cache-config 保存选择（单次运行也可显式传入 --cache <目录>）。".format(
+                suggested_non_cloud_cache_dir()
+            )
+        )
+    return None
+
+
 def has_credential(name, env_path=None):
     """Return boolean availability of a credential without exposing its value."""
     secrets = _read_secret_dict(env_path)
     if name == "ELSEVIER_INST_TOKEN":
         return bool(secrets.get("ELSEVIER_INST_TOKEN") or secrets.get("ELSEVIER_INSTTOKEN"))
+    if name == "SPRINGER_META_API_KEY":
+        return bool(secrets.get("SPRINGER_META_API_KEY") or secrets.get("SPRINGER_API_KEY"))
+    if name == "SPRINGER_OA_API_KEY":
+        return bool(secrets.get("SPRINGER_OA_API_KEY") or secrets.get("SPRINGER_API_KEY"))
     return bool(secrets.get(name))
 
 
@@ -144,8 +252,13 @@ def sanitize_text(text, env_path=None):
     for secret in _known_secrets(env_path):
         if secret in out:
             out = out.replace(secret, "[REDACTED]")
+        enc = urllib.parse.quote(secret, safe="")
+        if enc and enc != secret and enc in out:
+            out = out.replace(enc, "[REDACTED]")
     out = re.sub(r"(?i)(X-ELS-(?:APIKey|Insttoken)\s*[:=]\s*)\S+", r"\1[REDACTED]", out)
-    out = re.sub(r"(?i)(api[_-]?key\s*[:=]\s*)\S+", r"\1[REDACTED]", out)
+    out = re.sub(r"(?i)(Wiley-TDM-Client-Token\s*[:=]\s*)\S+", r"\1[REDACTED]", out)
+    out = re.sub(r"(?i)(Authorization\s*[:=]\s*Bearer\s+)\S+", r"\1[REDACTED]", out)
+    out = re.sub(r"(?i)(api[_-]?key\s*[:=&]\s*)[^&\s\"']+", r"\1[REDACTED]", out)
     return out
 
 
@@ -335,6 +448,72 @@ def parse_article_payload(payload, doi=""):
     }
 
 
+def parse_scopus_entry(entry):
+    """Extract normalized bibliographic fields, full abstract, and authors from a Scopus search entry."""
+    if not isinstance(entry, dict) or entry.get("error"):
+        return {}
+    vol = str(entry.get("volume") or entry.get("prism:volume") or "").strip()
+    cover = str(entry.get("prism:coverDate") or "").strip()
+    raw_desc = entry.get("dc:description") or ""
+    if isinstance(raw_desc, dict):
+        raw_desc = raw_desc.get("$") or ""
+    elif not isinstance(raw_desc, str):
+        raw_desc = ""
+    abstract = " ".join(str(raw_desc).split())
+
+    authors = []
+    raw_authors = entry.get("author")
+    if isinstance(raw_authors, dict):
+        raw_authors = [raw_authors]
+    if isinstance(raw_authors, list):
+        for a in raw_authors:
+            if not isinstance(a, dict):
+                continue
+            given = str(a.get("given-name") or "").strip()
+            surname = str(a.get("surname") or "").strip()
+            full_name = " ".join(filter(None, [given, surname])) or str(a.get("authname") or "").strip()
+            if full_name and full_name not in authors:
+                authors.append(full_name)
+    if not authors:
+        creator = str(entry.get("dc:creator") or "").strip()
+        if creator:
+            authors = [creator]
+
+    keywords = []
+    raw_kw = entry.get("authkeywords")
+    if isinstance(raw_kw, str):
+        keywords = [" ".join(k.split()) for k in raw_kw.split("|") if k.strip()]
+    elif isinstance(raw_kw, list):
+        for k in raw_kw:
+            s = k.get("$") if isinstance(k, dict) else str(k)
+            s = " ".join(str(s or "").split())
+            if s and s not in keywords:
+                keywords.append(s)
+
+    title = entry.get("dc:title") or ""
+    if isinstance(title, dict):
+        title = title.get("$") or ""
+    pages = str(entry.get("prism:pageRange") or entry.get("article-number") or "").strip()
+    print_date = cover[:7] if (vol and len(cover) >= 7) else ""
+    return {
+        "doi": normalize_doi(entry.get("prism:doi")),
+        "title": " ".join(str(title).split()),
+        "authors": authors,
+        "keywords": keywords,
+        "volume": vol,
+        "issue": str(entry.get("prism:issueIdentifier") or "").strip(),
+        "pages_or_number": pages,
+        "coverDate": cover,
+        "print_date": print_date,
+        "print_date_source": "scopus-cover-date" if print_date else "",
+        "published_date": cover if len(cover) >= 4 else "",
+        "abstract": abstract,
+        "abstract_source": "Scopus COMPLETE" if abstract else "",
+        "document_type": str(entry.get("subtypeDescription") or "").strip(),
+        "scopus_id": str(entry.get("dc:identifier") or "").strip(),
+    }
+
+
 def _article_cache_reusable(path, offline=False, refresh=False):
     if not path.is_file():
         return False
@@ -370,6 +549,7 @@ class ElsevierClient:
         refresh=False,
         pacing=DEFAULT_PACING_SECONDS,
         env_path=None,
+        scopus_view="auto",
     ):
         self.root = Path(cache_root) / "elsevier"
         self.scopus_dir = self.root / "scopus"
@@ -382,6 +562,11 @@ class ElsevierClient:
         self.refresh = bool(refresh)
         self.pacing = float(pacing)
         self.env_path = env_path
+        mode = str(scopus_view or "auto").strip().upper()
+        if mode not in ("AUTO", "COMPLETE", "STANDARD"):
+            raise ValueError("Invalid scopus_view: " + str(scopus_view))
+        self.scopus_view = mode
+        self.effective_scopus_view = "STANDARD" if mode == "STANDARD" else "COMPLETE"
         self.calls_used = 0
         self.scopus_calls = 0
         self.article_calls = 0
@@ -562,32 +747,55 @@ class ElsevierClient:
             return marker
         return payload
 
-    def scopus_page(self, query_str, start=0, count=25, pending_est=0):
-        """Fetch or replay one Scopus Search page (7-day cache TTL)."""
-        key_blob = json.dumps({"q": query_str, "start": start, "count": count}, sort_keys=True)
-        h = hashlib.sha256(key_blob.encode("utf-8")).hexdigest()
-        page_path = self.scopus_dir / (h + ".json")
+    def scopus_page(self, query_str, start=0, count=25, view=None, pending_est=0):
+        """Fetch or replay one Scopus Search page (7-day cache TTL); auto-downgrades COMPLETE->STANDARD if unentitled."""
+        req_view = str(view).strip().upper() if view else self.effective_scopus_view
+        if req_view not in ("COMPLETE", "STANDARD"):
+            req_view = "STANDARD"
+        eff_count = min(int(count), 25) if req_view == "COMPLETE" else int(count)
+
+        def _cache_path_for(vname):
+            blob = {"q": query_str, "start": start, "count": eff_count}
+            if vname == "COMPLETE":
+                blob["view"] = "COMPLETE"
+            h = hashlib.sha256(json.dumps(blob, sort_keys=True).encode("utf-8")).hexdigest()
+            return self.scopus_dir / (h + ".json")
+
+        page_path = _cache_path_for(req_view)
         if page_path.is_file() and (self.offline or (not self.refresh and _is_fresh(_load_json(page_path).get("_retrieved_at"), TTL_DAYS))):
             self.cache_hits += 1
             return _load_json(page_path), True
 
         if self.offline:
+            if view is None and req_view == "COMPLETE":
+                std_path = _cache_path_for("STANDARD")
+                if std_path.is_file():
+                    self.cache_hits += 1
+                    return _load_json(std_path), True
             return None, False
 
-        params = urllib.parse.urlencode({"query": query_str, "count": count, "start": start})
+        query_params = {"query": query_str, "count": eff_count, "start": start}
+        if req_view == "COMPLETE":
+            query_params["view"] = "COMPLETE"
+        params = urllib.parse.urlencode(query_params)
         url = "https://api.elsevier.com/content/search/scopus?" + params
         code, payload = self._request_json(url, bucket="scopus", pending_est=pending_est)
         if code == 200 and isinstance(payload, dict) and "search-results" in payload:
             wrapped = dict(payload)
             wrapped["_retrieved_at"] = _now_utc_iso()
             wrapped["_query"] = query_str
+            wrapped["_view"] = req_view
             _save_json(page_path, wrapped)
             return wrapped, False
+        if req_view == "COMPLETE" and code in (400, 401, 403) and view is None and self.scopus_view == "AUTO":
+            self.effective_scopus_view = "STANDARD"
+            return self.scopus_page(query_str, start=start, count=count, view="STANDARD", pending_est=pending_est)
         return {"_http_error": code, "error": (payload or {}).get("error") or ("HTTP " + str(code))}, False
 
     def summary(self):
         return {
             "enabled": True,
+            "scopus_view": self.effective_scopus_view,
             "calls_used": self.calls_used,
             "scopus_calls": self.scopus_calls,
             "article_calls": self.article_calls,
@@ -766,8 +974,117 @@ def backfill_candidates_meta_abs(client, candidates):
     return stats
 
 
-def _load_dois_args(args):
+def backfill_candidates_scopus_complete(client, candidates, batch_size=18):
+    """Fetch Scopus COMPLETE view in DOI batches for candidates still missing abstracts or full metadata."""
+    by_doi = {}
+    targets = []
+    for row in candidates:
+        doi = normalize_doi(row.get("doi") or row.get("record_id"))
+        if not doi or not doi.startswith("10."):
+            continue
+        needs_abs = not (row.get("abstract") or "").strip()
+        needs_date = not (row.get("print_date") or "").strip()
+        needs_authors = len(row.get("authors") or []) <= 1
+        if needs_abs or needs_date or needs_authors:
+            by_doi[doi] = row
+            targets.append(doi)
+
+    stats = {
+        "eligible": len(targets),
+        "batches": 0,
+        "updated": 0,
+        "abstracts_added": 0,
+        "authors_updated": 0,
+        "dates_added": 0,
+        "scopus_view": client.effective_scopus_view,
+    }
+    if not targets or client.effective_scopus_view == "STANDARD":
+        return stats
+
+    batches = _chunks(targets, max(1, min(int(batch_size), 25)))
+    for idx, chunk in enumerate(batches):
+        if client.effective_scopus_view == "STANDARD":
+            break
+        q = " OR ".join('DOI("{}")'.format(d) for d in chunk)
+        data, _ = client.scopus_page(q, start=0, count=25, pending_est=len(batches) - idx)
+        stats["batches"] += 1
+        stats["scopus_view"] = client.effective_scopus_view
+        if client.effective_scopus_view == "STANDARD" or not data or "_http_error" in data:
+            if client.effective_scopus_view == "STANDARD":
+                break
+            continue
+        entries = ((data.get("search-results") or {}).get("entry")) or []
+        for entry in entries:
+            parsed = parse_scopus_entry(entry)
+            edoi = parsed.get("doi")
+            if not edoi or edoi not in by_doi:
+                continue
+            row = by_doi[edoi]
+            changed = False
+            if parsed.get("abstract") and not (row.get("abstract") or "").strip():
+                row["abstract"] = parsed["abstract"]
+                row["abstract_source"] = "Scopus COMPLETE"
+                stats["abstracts_added"] += 1
+                changed = True
+            if len(parsed.get("authors") or []) > len(row.get("authors") or []):
+                row["authors"] = parsed["authors"]
+                stats["authors_updated"] += 1
+                changed = True
+            if parsed.get("keywords"):
+                kws = row.setdefault("keywords", [])
+                for kw in parsed["keywords"]:
+                    if kw not in kws:
+                        kws.append(kw)
+                        changed = True
+            if parsed.get("volume") and not (row.get("volume") or "").strip():
+                row["volume"] = parsed["volume"]
+                changed = True
+            if parsed.get("issue") and not (row.get("issue") or "").strip():
+                row["issue"] = parsed["issue"]
+                changed = True
+            if parsed.get("pages_or_number") and not (row.get("pages_or_number") or "").strip():
+                row["pages_or_number"] = parsed["pages_or_number"]
+                changed = True
+            if parsed.get("volume") and parsed.get("print_date") and not (row.get("print_date") or "").strip():
+                row["print_date"] = parsed["print_date"]
+                row["print_date_source"] = "scopus-cover-date"
+                stats["dates_added"] += 1
+                changed = True
+            if parsed.get("abstract") and "Scopus COMPLETE" not in row.setdefault("channels", []):
+                row["channels"].append("Scopus COMPLETE")
+            if changed:
+                stats["updated"] += 1
+    return stats
+
+
+def _import_publishers():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import publishers  # noqa: E402
+    return publishers
+
+
+def _load_candidate_map(run_dir):
+    out = {}
+    if not run_dir:
+        return out
+    cand_path = Path(run_dir) / "candidate_papers.jsonl"
+    if not cand_path.is_file():
+        return out
+    for line in cand_path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        d = normalize_doi(rec.get("doi") or rec.get("record_id"))
+        if d.startswith("10."):
+            out[d] = rec
+    return out
+
+
+def _load_dois_args(args, prefixes=None):
     dois = []
+    explicit_only = bool(getattr(args, "dois", None) or getattr(args, "dois_file", None))
     if getattr(args, "dois", None):
         dois.extend(d.strip() for d in args.dois.split(",") if d.strip())
     if getattr(args, "dois_file", None):
@@ -775,7 +1092,7 @@ def _load_dois_args(args):
             s = line.strip()
             if s and not s.startswith("#"):
                 dois.append(s)
-    if getattr(args, "run_dir", None):
+    if not explicit_only and getattr(args, "run_dir", None):
         cand_path = Path(args.run_dir) / "candidate_papers.jsonl"
         if cand_path.is_file():
             for line in cand_path.read_text(encoding="utf-8-sig").splitlines():
@@ -783,92 +1100,652 @@ def _load_dois_args(args):
                     continue
                 rec = json.loads(line)
                 d = normalize_doi(rec.get("doi") or rec.get("record_id"))
-                if d.startswith("10.1016/"):
+                if d:
                     dois.append(d)
     seen = set()
     out = []
     for d in dois:
         nd = normalize_doi(d)
-        if nd.startswith("10.1016/") and nd not in seen:
+        if not nd.startswith("10."):
+            continue
+        if prefixes is not None and not nd.startswith(prefixes):
+            continue
+        if nd not in seen:
             seen.add(nd)
             out.append(nd)
     return out
 
 
+def _inspect_install_and_caches(resolved_cache, project_dir=None, check_legacy_caches=True, check_duplicate_skills=True):
+    """Detect legacy per-project caches, cloud-synced cache paths, and older/duplicate skill installs."""
+    legacy_caches = []
+    duplicate_skills = []
+    notices = []
+
+    resolved_str = str(resolved_cache.resolve()) if resolved_cache else ""
+    if resolved_cache and check_legacy_caches and _is_cloud_synced_path(resolved_cache):
+        notices.append(
+            "当前缓存路径位于云同步目录（{}），大量小文件可能触发网盘频繁同步与卡顿，建议迁至非云同步本地目录。".format(
+                resolved_str
+            )
+        )
+
+    if check_legacy_caches:
+        roots = [Path.cwd().resolve(), Path.cwd().resolve().parent]
+        if project_dir:
+            pd = Path(project_dir).expanduser().resolve()
+            roots.extend([pd, pd.parent])
+        cand_dirs = []
+        seen_cands = set()
+
+        def _add_cand(p):
+            try:
+                rp = p.resolve()
+            except OSError:
+                return
+            key = str(rp).lower()
+            if resolved_str and key == resolved_str.lower():
+                return
+            if key not in seen_cands:
+                seen_cands.add(key)
+                cand_dirs.append(rp)
+
+        for r in roots:
+            _add_cand(r / ".literature-cache")
+            _add_cand(r / ".elsevier-cache")
+            try:
+                if r.is_dir():
+                    for sub in r.glob("*/.literature-cache"):
+                        _add_cand(sub)
+                    for sub in r.glob("*/.elsevier-cache"):
+                        _add_cand(sub)
+            except OSError:
+                pass
+        _add_cand(Path.home() / ".literature-cache")
+
+        for cd in cand_dirs:
+            try:
+                if not cd.is_dir():
+                    continue
+                bytes_exact = 0
+                cnt = 0
+                for root_p, _, fns in os.walk(str(cd)):
+                    rp_obj = Path(root_p)
+                    for fn in fns:
+                        cnt += 1
+                        try:
+                            bytes_exact += (rp_obj / fn).stat().st_size
+                        except OSError:
+                            pass
+                        if cnt >= 5000:
+                            break
+                    if cnt >= 5000:
+                        break
+                if cnt > 0:
+                    legacy_caches.append({
+                        "path": str(cd),
+                        "files": cnt,
+                        "files_truncated": cnt >= 5000,
+                        "approx_mb": round(bytes_exact / (1024.0 * 1024.0), 2),
+                    })
+            except OSError:
+                continue
+        if legacy_caches:
+            desc = "；".join("{}（{} 个文件，约 {} MB）".format(c["path"], c["files"], c["approx_mb"]) for c in legacy_caches[:5])
+            notices.append(
+                "检测到旧版分散缓存目录：{}。可执行 elsevier.py migrate-cache 合并至共享缓存以免重复消耗配额；若您确认需要保留按项目分开缓存，可执行 elsevier.py cache-config --dismiss-legacy-check 以后不再检查。".format(
+                    desc
+                )
+            )
+
+    if check_duplicate_skills:
+        this_skill = Path(__file__).resolve().parents[1]
+        base_dirs = [Path.cwd().resolve()]
+        if project_dir:
+            base_dirs.append(Path(project_dir).expanduser().resolve())
+        skill_cands = []
+        for b in base_dirs:
+            skill_cands.append(("workspace", b / ".agents" / "skills" / "composites-literature-search"))
+            skill_cands.append(("workspace", b / ".gemini" / "skills" / "composites-literature-search"))
+            skill_cands.append(("workspace", b / ".claude" / "skills" / "composites-literature-search"))
+        home = Path.home()
+        skill_cands.extend([
+            ("global", home / ".gemini" / "config" / "skills" / "composites-literature-search"),
+            ("global", home / ".gemini" / "antigravity" / "skills" / "composites-literature-search"),
+            ("global", home / ".claude" / "skills" / "composites-literature-search"),
+            ("global", home / ".codex" / "skills" / "composites-literature-search"),
+        ])
+        seen_sk = {str(this_skill).lower()}
+        for scope, sk in skill_cands:
+            try:
+                rsk = sk.resolve()
+            except OSError:
+                continue
+            k = str(rsk).lower()
+            if k in seen_sk or not (rsk / "SKILL.md").is_file():
+                continue
+            seen_sk.add(k)
+            el_py = rsk / "scripts" / "elsevier.py"
+            pub_py = rsk / "scripts" / "publishers.py"
+            other_ver = "unknown_or_legacy"
+            if el_py.is_file():
+                try:
+                    m = re.search(r'SKILL_VERSION\s*=\s*["\']([^"\']+)["\']', el_py.read_text(encoding="utf-8", errors="ignore"))
+                    if m:
+                        other_ver = m.group(1)
+                except OSError:
+                    pass
+            duplicate_skills.append({
+                "scope": scope,
+                "path": str(rsk),
+                "version": other_ver,
+                "has_publishers_module": pub_py.is_file(),
+            })
+            notices.append(
+                "检测到另一份{}技能副本：{}（版本 {}）。项目级旧副本优先级可能遮蔽当前新版（{}），建议清理或同步更新。".format(
+                    "工作区级" if scope == "workspace" else "全局", str(rsk), other_ver, SKILL_VERSION
+                )
+            )
+
+    return legacy_caches, duplicate_skills, notices
+
+
 def _cmd_check_env(args):
+    prefs = load_user_prefs()
+    env_cache = _read_config_key("LITERATURE_CACHE_DIR")
+    resolved = resolve_cache_dir(
+        explicit_cache=getattr(args, "cache", None),
+        fallback_parent=getattr(args, "project_dir", None),
+        require_configured=False,
+    )
+    is_configured = bool(env_cache or prefs.get("cache_configured") or getattr(args, "cache", None))
+    cache_mode = "env_override" if env_cache else (prefs.get("cache_mode") or "unconfigured")
+    dismissed = bool(prefs.get("legacy_check_dismissed"))
+    already_checked = bool(is_configured and prefs.get("checked_skill_version") == SKILL_VERSION)
+    force_scan = bool(getattr(args, "scan_legacy", False))
+    should_scan = force_scan or (not already_checked and (not is_configured or not dismissed))
+
+    legacy_caches = []
+    duplicate_skills = []
+    notices = []
+    if should_scan:
+        check_caches = force_scan or (not dismissed and cache_mode != "per_project")
+        legacy_caches, duplicate_skills, notices = _inspect_install_and_caches(
+            resolved,
+            project_dir=getattr(args, "project_dir", None),
+            check_legacy_caches=check_caches,
+            check_duplicate_skills=True,
+        )
+        if is_configured and not notices and prefs.get("checked_skill_version") != SKILL_VERSION:
+            updated = dict(prefs)
+            updated["skill_version"] = SKILL_VERSION
+            updated["checked_skill_version"] = SKILL_VERSION
+            try:
+                save_user_prefs(updated)
+            except (OSError, PermissionError):
+                pass
+
+    if not is_configured:
+        notices.insert(
+            0,
+            "尚未设置文献缓存目录：首次使用前请询问用户选择非云同步全局共享目录（推荐参考 {}）或按项目分开缓存，再用 elsevier.py cache-config 保存。".format(
+                suggested_non_cloud_cache_dir()
+            ),
+        )
+
     out = {
+        "skill_version": SKILL_VERSION,
         "elsevier_api_key": has_credential("ELSEVIER_API_KEY"),
         "elsevier_inst_token": has_credential("ELSEVIER_INST_TOKEN"),
         "openalex_api_key": has_credential("OPENALEX_API_KEY"),
+        "tdm_api_token": has_credential("TDM_API_TOKEN"),
+        "springer_meta_api_key": has_credential("SPRINGER_META_API_KEY"),
+        "springer_oa_api_key": has_credential("SPRINGER_OA_API_KEY"),
+        "cache_configured": is_configured,
+        "cache_mode": cache_mode,
+        "default_cache_dir": str(resolved) if resolved else None,
+        "suggested_cache_dir": suggested_non_cloud_cache_dir(),
+        "legacy_check_dismissed": dismissed,
+        "scan_skipped_reason": "already_checked_for_current_version" if not should_scan else "",
+        "legacy_caches": legacy_caches,
+        "duplicate_skills": duplicate_skills,
+        "upgrade_notices": notices,
     }
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
 
+def _cmd_cache_config(args):
+    prefs = load_user_prefs()
+    if args.mode:
+        if args.mode == "global":
+            if not args.path:
+                raise ValueError("--mode global 需要同时传入 --path <全局缓存路径>")
+            target = Path(args.path).expanduser().resolve()
+            target.mkdir(parents=True, exist_ok=True)
+            prefs["cache_mode"] = "global"
+            prefs["cache_dir"] = str(target)
+        else:
+            prefs["cache_mode"] = "per_project"
+        prefs["cache_configured"] = True
+    if args.dismiss_legacy_check:
+        prefs["legacy_check_dismissed"] = True
+    if args.reset_legacy_check:
+        prefs["legacy_check_dismissed"] = False
+        prefs.pop("checked_skill_version", None)
+    prefs["skill_version"] = SKILL_VERSION
+    if not args.reset_legacy_check:
+        prefs["checked_skill_version"] = SKILL_VERSION
+    prefs["updated_at"] = _now_utc_iso()
+    saved_path = save_user_prefs(prefs)
+    out = {
+        "config_file": str(saved_path),
+        "cache_configured": bool(prefs.get("cache_configured")),
+        "cache_mode": prefs.get("cache_mode") or "unconfigured",
+        "cache_dir": prefs.get("cache_dir") or None,
+        "legacy_check_dismissed": bool(prefs.get("legacy_check_dismissed")),
+        "cloud_sync_warning": bool(prefs.get("cache_mode") == "global" and prefs.get("cache_dir") and _is_cloud_synced_path(prefs["cache_dir"])),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _should_replace_cache_file(rel_path, src_file, dst_file):
+    if not dst_file.exists():
+        return True
+    name = src_file.name.lower()
+    if name == "quota_state.json":
+        try:
+            s_obj = _load_json(src_file)
+            d_obj = _load_json(dst_file)
+            s_eps = (s_obj.get("endpoints") or {}) if isinstance(s_obj, dict) else {}
+            d_eps = (d_obj.get("endpoints") or {}) if isinstance(d_obj, dict) else {}
+            s_ts = max([str(v.get("updated_at") or "") for v in s_eps.values()] + [""])
+            d_ts = max([str(v.get("updated_at") or "") for v in d_eps.values()] + [""])
+            return s_ts > d_ts
+        except (OSError, ValueError):
+            return False
+    if name == "manifest.json":
+        try:
+            s_obj = _load_json(src_file)
+            d_obj = _load_json(dst_file)
+            return s_obj.get("status") == "complete" and d_obj.get("status") != "complete"
+        except (OSError, ValueError):
+            return False
+    return False
+
+
+def _cmd_migrate_cache(args):
+    target = resolve_cache_dir(explicit_cache=args.target, require_configured=True)
+    target.mkdir(parents=True, exist_ok=True)
+    target_key = str(target.resolve()).lower()
+
+    copied = 0
+    skipped = 0
+    bytes_copied = 0
+    merged_sources = []
+
+    for raw_src in args.sources:
+        src = Path(raw_src).expanduser().resolve()
+        if not src.is_dir():
+            raise ValueError("Source cache directory does not exist: " + str(src))
+        if str(src).lower() == target_key:
+            merged_sources.append({"source": str(src), "status": "skipped_same_as_target"})
+            continue
+
+        src_rels = []
+        src_copied = 0
+        src_skipped = 0
+        for root_p, _, filenames in os.walk(str(src)):
+            rp = Path(root_p)
+            for fn in filenames:
+                sf = rp / fn
+                rel = sf.relative_to(src)
+                src_rels.append(rel)
+                df = target / rel
+                df.parent.mkdir(parents=True, exist_ok=True)
+                if _should_replace_cache_file(rel, sf, df):
+                    shutil.copy2(str(sf), str(df))
+                    sz = sf.stat().st_size
+                    bytes_copied += sz
+                    copied += 1
+                    src_copied += 1
+                else:
+                    skipped += 1
+                    src_skipped += 1
+
+        deleted = False
+        if args.delete_source:
+            missing = [str(rel) for rel in src_rels if not (target / rel).is_file()]
+            if missing:
+                raise OSError("Verification failed before deleting source {}; missing files: {}".format(src, missing[:3]))
+            shutil.rmtree(str(src))
+            deleted = True
+
+        merged_sources.append({
+            "source": str(src),
+            "copied_files": src_copied,
+            "skipped_existing": src_skipped,
+            "deleted_source": deleted,
+        })
+
+    prefs = load_user_prefs()
+    if prefs:
+        prefs["skill_version"] = SKILL_VERSION
+        prefs["checked_skill_version"] = SKILL_VERSION
+        try:
+            save_user_prefs(prefs)
+        except (OSError, PermissionError):
+            pass
+
+    out = {
+        "target_cache_dir": str(target),
+        "copied_files": copied,
+        "skipped_existing": skipped,
+        "bytes_copied": bytes_copied,
+        "sources": merged_sources,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_quota_status(args):
-    client = ElsevierClient(args.cache, offline=True)
-    print(json.dumps(client.quota_state, ensure_ascii=False, indent=2))
+    pub = _import_publishers()
+    cache_dir = resolve_cache_dir(getattr(args, "cache", None), require_configured=False)
+    if cache_dir is None:
+        out = {
+            "cache_configured": False,
+            "cache_dir": None,
+            "message": "尚未配置全局或按项目缓存目录；请先运行 elsevier.py cache-config。",
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    el_client = ElsevierClient(cache_dir, offline=True)
+    sp_client = pub.SpringerClient(cache_dir, offline=True)
+    sp_client._bucket_state("springer_meta")
+    sp_client._bucket_state("springer_oa")
+    wi_client = pub.WileyTDMClient(cache_dir, offline=True)
+    out = {
+        "cache_configured": True,
+        "cache_dir": str(cache_dir),
+        "elsevier": el_client.quota_state,
+        "springer": sp_client.quota_state.get("endpoints") or {},
+        "wiley": wi_client.summary(),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
 def _cmd_estimate(args):
-    dois = _load_dois_args(args)
-    client = ElsevierClient(args.cache, offline=True)
+    pub = _import_publishers()
+    fallback_p = args.run_dir.resolve().parent if getattr(args, "run_dir", None) else None
+    cache_dir = resolve_cache_dir(getattr(args, "cache", None), fallback_parent=fallback_p, require_configured=True)
+    dois = _load_dois_args(args, prefixes=None)
+    el_client = ElsevierClient(cache_dir, offline=True)
+    sp_client = pub.SpringerClient(cache_dir, offline=True)
+    wi_client = pub.WileyTDMClient(cache_dir, offline=True)
+
     need_meta = 0
     need_full = 0
+    el_count = 0
+    sp_count = 0
+    need_sp_jats = 0
+    wi_count = 0
+    need_wi_pdf = 0
+    other_count = 0
+
     for d in dois:
         slug = sanitize_doi(d)
-        fp = client.art_dir / (slug + "__FULL.json")
-        mp = client.art_dir / (slug + "__META_ABS.json")
-        has_full = _article_cache_reusable(fp, offline=False, refresh=False)
-        has_meta = has_full or _article_cache_reusable(mp, offline=False, refresh=False)
-        if not has_meta:
-            need_meta += 1
-        if not has_full:
-            need_full += 1
+        if d.startswith("10.1016/"):
+            el_count += 1
+            fp = el_client.art_dir / (slug + "__FULL.json")
+            mp = el_client.art_dir / (slug + "__META_ABS.json")
+            has_full = _article_cache_reusable(fp, offline=False, refresh=False)
+            has_meta = has_full or _article_cache_reusable(mp, offline=False, refresh=False)
+            if not has_meta:
+                need_meta += 1
+            if not has_full:
+                need_full += 1
+        elif pub.is_springer_doi(d):
+            sp_count += 1
+            jp = sp_client.oa_jats_dir / (slug + "__JATS.json")
+            if not jp.is_file():
+                need_sp_jats += 1
+        elif pub.is_wiley_doi(d):
+            wi_count += 1
+            pp = wi_client.pdf_dir / (slug + ".pdf")
+            if not pp.is_file():
+                need_wi_pdf += 1
+        else:
+            other_count += 1
+
     out = {
-        "eligible_10_1016_dois": len(dois),
-        "need_meta_abs_calls": need_meta,
-        "need_full_calls": need_full,
-        "quota_state": client.quota_state.get("endpoints") or {},
+        "cache_dir": str(cache_dir),
+        "total_dois": len(dois),
+        "elsevier_10_1016": {
+            "eligible": el_count,
+            "need_meta_abs_calls": need_meta,
+            "need_full_calls": need_full,
+        },
+        "springer_oa": {
+            "eligible": sp_count,
+            "need_jats_calls": need_sp_jats,
+        },
+        "wiley_tdm": {
+            "eligible": wi_count,
+            "need_pdf_downloads": need_wi_pdf,
+        },
+        "other_or_external_oa": other_count,
+        "quota_state": {
+            "elsevier": el_client.quota_state.get("endpoints") or {},
+            "springer": sp_client.quota_state.get("endpoints") or {},
+            "wiley": wi_client.summary(),
+        },
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
 def _cmd_fetch(args, view):
-    dois = _load_dois_args(args)
-    client = ElsevierClient(
-        args.cache,
+    pub = _import_publishers()
+    fallback_p = args.run_dir.resolve().parent if getattr(args, "run_dir", None) else None
+    cache_dir = resolve_cache_dir(getattr(args, "cache", None), fallback_parent=fallback_p, require_configured=True)
+    pub_mode = getattr(args, "publishers", "auto") if view == "FULL" else "auto"
+    cand_map = _load_candidate_map(getattr(args, "run_dir", None))
+
+    if view == "META_ABS":
+        dois = _load_dois_args(args, prefixes=("10.1016/",) + pub.SPRINGER_DOI_PREFIXES)
+        el_client = ElsevierClient(
+            cache_dir,
+            max_calls=args.max_calls,
+            reserve=args.reserve,
+            allow_below_reserve=args.allow_below_reserve,
+            offline=args.offline,
+            refresh=args.refresh,
+        )
+        sp_client = pub.SpringerClient(cache_dir, offline=args.offline, refresh=args.refresh)
+        ok = 0
+        errors = 0
+        sp_rows = []
+        for idx, d in enumerate(dois):
+            if d.startswith("10.1016/"):
+                payload = el_client.get_article(d, view="META_ABS", pending_est=len(dois) - idx)
+                parsed = parse_article_payload(payload, doi=d) if payload else {}
+                if payload and not parsed.get("_http_error"):
+                    ok += 1
+                else:
+                    errors += 1
+            elif pub.is_springer_doi(d):
+                sp_rows.append({"doi": d, "abstract": "", "authors": [], "print_date": ""})
+        sp_stats = {}
+        if sp_rows:
+            sp_stats = pub.backfill_candidates_springer_meta(sp_client, sp_rows)
+            ok += sum(1 for r in sp_rows if (r.get("abstract") or "").strip())
+            errors += sum(1 for r in sp_rows if not (r.get("abstract") or "").strip())
+        out = {
+            "cache_dir": str(cache_dir),
+            "view": view,
+            "requested": len(dois),
+            "ok_or_cached": ok,
+            "errors": errors,
+            "elsevier_summary": el_client.summary(),
+            "springer_backfill": sp_stats,
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    dois = _load_dois_args(args, prefixes=None)
+    el_client = ElsevierClient(
+        cache_dir,
         max_calls=args.max_calls,
         reserve=args.reserve,
         allow_below_reserve=args.allow_below_reserve,
         offline=args.offline,
         refresh=args.refresh,
     )
-    ok = 0
-    errors = 0
-    for idx, d in enumerate(dois):
-        payload = client.get_article(d, view=view, pending_est=len(dois) - idx)
+    sp_client = pub.SpringerClient(
+        cache_dir,
+        max_calls=getattr(args, "springer_max_calls", pub.DEFAULT_SPRINGER_MAX_CALLS),
+        reserve=getattr(args, "springer_reserve", pub.DEFAULT_SPRINGER_RESERVE),
+        allow_below_reserve=args.allow_below_reserve,
+        offline=args.offline,
+        refresh=args.refresh,
+    )
+    wi_client = pub.WileyTDMClient(
+        cache_dir,
+        offline=args.offline,
+        refresh=args.refresh,
+    )
+
+    el_dois = [d for d in dois if d.startswith("10.1016/") and pub_mode in ("auto", "elsevier")]
+    sp_dois = [d for d in dois if pub.is_springer_doi(d) and pub_mode in ("auto", "springer")]
+    wi_dois = [d for d in dois if pub.is_wiley_doi(d) and pub_mode in ("auto", "wiley")]
+    other_dois = [d for d in dois if d not in el_dois and d not in sp_dois and d not in wi_dois]
+
+    el_ok = el_err = 0
+    for idx, d in enumerate(el_dois):
+        payload = el_client.get_article(d, view="FULL", pending_est=len(el_dois) - idx)
         parsed = parse_article_payload(payload, doi=d) if payload else {}
         if payload and not parsed.get("_http_error"):
-            ok += 1
+            el_ok += 1
         else:
-            errors += 1
+            el_err += 1
+
+    manual_or_external = []
+    sp_ok = sp_non_oa = sp_err = 0
+    for idx, d in enumerate(sp_dois):
+        cand = cand_map.get(d) or {}
+        known_oa = cand.get("is_oa")
+        res = sp_client.get_oa_jats(d, known_is_oa=known_oa, pending_est=len(sp_dois) - idx)
+        if res is None:
+            sp_err += 1
+            manual_or_external.append({
+                "doi": d,
+                "publisher": "Springer/Nature",
+                "reason": "no_key_or_offline_miss",
+                "manual_url": cand.get("open_access_url") or ("https://doi.org/" + d),
+            })
+        elif res.get("_cache_marker") in ("not_oa", "not_oa_skipped"):
+            sp_non_oa += 1
+            manual_or_external.append({
+                "doi": d,
+                "publisher": "Springer/Nature",
+                "reason": res.get("_cache_marker"),
+                "manual_url": cand.get("open_access_url") or ("https://doi.org/" + d),
+            })
+        elif res.get("_http_error"):
+            sp_err += 1
+            manual_or_external.append({
+                "doi": d,
+                "publisher": "Springer/Nature",
+                "reason": res.get("error") or ("http_" + str(res.get("_http_error"))),
+                "manual_url": cand.get("open_access_url") or ("https://doi.org/" + d),
+            })
+        else:
+            sp_ok += 1
+
+    wi_ok = wi_err = 0
+    for d in wi_dois:
+        cand = cand_map.get(d) or {}
+        known_oa = cand.get("is_oa")
+        res = wi_client.download_pdf(d, known_is_oa=known_oa)
+        st = res.get("status")
+        if st in ("downloaded", "cached"):
+            wi_ok += 1
+        else:
+            wi_err += 1
+            entry = {
+                "doi": d,
+                "publisher": "Wiley",
+                "reason": st,
+                "manual_url": res.get("manual_url") or ("https://onlinelibrary.wiley.com/doi/epdf/" + d),
+            }
+            if res.get("error"):
+                entry["error"] = res["error"]
+            manual_or_external.append(entry)
+
+    for d in other_dois:
+        cand = cand_map.get(d) or {}
+        manual_or_external.append({
+            "doi": d,
+            "publisher": "Other",
+            "reason": "external_or_unselected_publisher",
+            "manual_url": cand.get("open_access_url") or cand.get("paper_url") or ("https://doi.org/" + d),
+        })
+
     out = {
+        "cache_dir": str(cache_dir),
         "view": view,
+        "publishers_mode": pub_mode,
         "requested": len(dois),
-        "ok_or_cached": ok,
-        "errors": errors,
-        "summary": client.summary(),
+        "ok_or_cached": el_ok + sp_ok + wi_ok,
+        "elsevier": {
+            "requested": len(el_dois),
+            "ok_or_cached": el_ok,
+            "errors": el_err,
+            "summary": el_client.summary(),
+        },
+        "springer": {
+            "requested": len(sp_dois),
+            "oa_jats_ok_or_cached": sp_ok,
+            "non_oa_or_skipped": sp_non_oa,
+            "errors": sp_err,
+            "summary": sp_client.summary(),
+        },
+        "wiley": {
+            "requested": len(wi_dois),
+            "pdf_ok_or_cached": wi_ok,
+            "errors_or_forbidden": wi_err,
+            "summary": wi_client.summary(),
+        },
+        "manual_or_external_oa": manual_or_external,
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
+def _extract_snippets_from_text(text, kw_re, max_snips=8):
+    snips = []
+    if len(text) > 100 and kw_re:
+        for s in re.split(r"(?<=[.!?])\s+", text):
+            if 40 <= len(s) <= 320 and kw_re.search(s):
+                if not any(bad in s for bad in ("Copyright", "Elsevier", "https://doi.org", "et al.,")):
+                    snips.append(s.strip())
+            if len(snips) >= max_snips:
+                break
+    return snips
+
+
 def _cmd_digest(args):
-    dois = _load_dois_args(args)
-    client = ElsevierClient(args.cache, offline=True)
+    pub = _import_publishers()
+    fallback_p = args.run_dir.resolve().parent if getattr(args, "run_dir", None) else None
+    cache_dir = resolve_cache_dir(getattr(args, "cache", None), fallback_parent=fallback_p, require_configured=True)
+    dois = _load_dois_args(args, prefixes=None)
+    cand_map = _load_candidate_map(getattr(args, "run_dir", None))
+    el_client = ElsevierClient(cache_dir, offline=True)
+    sp_client = pub.SpringerClient(cache_dir, offline=True)
+    wi_client = pub.WileyTDMClient(cache_dir, offline=True)
+
     terms = []
     if args.keywords:
         terms.extend(k.strip() for k in args.keywords.split(",") if k.strip())
@@ -881,6 +1758,7 @@ def _cmd_digest(args):
         "umat", "cohesive", "czm", "residual stress", "thermal stress", "tfmc", "kmc",
         "bond-boost", "nep", "machine learning", "pyrolytic carbon", "pyrocarbon",
         "timestep", "ensemble", "npt", "nvt", "fs", "ps", "ns", "validation", "experiment",
+        "quantum", "variational", "qaoa", "vqe", "hhl", "tensor network", "qubo",
     ]
     all_kws = sorted({t.lower() for t in (terms + base_kws) if len(t.strip()) >= 2}, key=len, reverse=True)
     kw_re = re.compile("|".join(re.escape(k) for k in all_kws), re.I) if all_kws else None
@@ -888,43 +1766,89 @@ def _cmd_digest(args):
     entries = []
     for d in dois:
         slug = sanitize_doi(d)
-        raw = None
-        view = None
-        for v in ("FULL", "META_ABS"):
-            p = client.art_dir / "{}__{}.json".format(slug, v)
-            if p.is_file():
-                raw = _load_json(p)
-                view = v
-                break
-        if not raw:
-            continue
-        parsed = parse_article_payload(raw, doi=d)
-        if parsed.get("_cache_marker"):
-            continue
-        orig = " ".join((parsed.get("originalText") or "").split())
-        snips = []
-        if len(orig) > 400 and kw_re:
-            body = orig[: int(len(orig) * 0.78)]
-            for s in re.split(r"(?<=[.!?])\s+", body):
-                if 40 <= len(s) <= 320 and kw_re.search(s):
-                    if not any(bad in s for bad in ("Copyright", "Elsevier", "https://doi.org", "et al.,")):
-                        snips.append(s.strip())
-                if len(snips) >= 8:
+        cand = cand_map.get(d) or {}
+
+        if d.startswith("10.1016/"):
+            raw = None
+            view = None
+            for v in ("FULL", "META_ABS"):
+                p = el_client.art_dir / "{}__{}.json".format(slug, v)
+                if p.is_file():
+                    raw = _load_json(p)
+                    view = v
                     break
-        entries.append({
-            "doi": parsed.get("doi") or d,
-            "view": view,
-            "title": parsed.get("title") or "",
-            "publicationName": parsed.get("publicationName") or "",
-            "volume": parsed.get("volume") or "",
-            "issue": parsed.get("issue") or "",
-            "pageRange": parsed.get("pageRange") or "",
-            "coverDate": parsed.get("coverDate") or "",
-            "pubType": parsed.get("pubType") or "",
-            "abstract": parsed.get("abstract") or "",
-            "orig_len": parsed.get("orig_len") or 0,
-            "body_snippets": snips,
-        })
+            if raw:
+                parsed = parse_article_payload(raw, doi=d)
+                if not parsed.get("_cache_marker"):
+                    orig = " ".join((parsed.get("originalText") or "").split())
+                    snips = _extract_snippets_from_text(orig[: int(len(orig) * 0.78)], kw_re) if len(orig) > 400 else []
+                    entries.append({
+                        "doi": parsed.get("doi") or d,
+                        "source_format": "ELSEVIER_" + view,
+                        "view": view,
+                        "title": parsed.get("title") or cand.get("title") or "",
+                        "publicationName": parsed.get("publicationName") or cand.get("journal") or "",
+                        "volume": parsed.get("volume") or cand.get("volume") or "",
+                        "issue": parsed.get("issue") or cand.get("issue") or "",
+                        "pageRange": parsed.get("pageRange") or cand.get("pages_or_number") or "",
+                        "coverDate": parsed.get("coverDate") or "",
+                        "pubType": parsed.get("pubType") or "",
+                        "abstract": parsed.get("abstract") or cand.get("abstract") or "",
+                        "orig_len": parsed.get("orig_len") or 0,
+                        "body_snippets": snips,
+                    })
+                    continue
+
+        if pub.is_springer_doi(d):
+            jp = sp_client.oa_jats_dir / (slug + "__JATS.json")
+            if jp.is_file():
+                jdata = _load_json(jp)
+                if not jdata.get("_cache_marker"):
+                    body_txt = " ".join((jdata.get("body_text") or "").split())
+                    snips = _extract_snippets_from_text(body_txt, kw_re)
+                    entries.append({
+                        "doi": jdata.get("doi") or d,
+                        "source_format": "SPRINGER_JATS",
+                        "view": "JATS",
+                        "title": jdata.get("title") or cand.get("title") or "",
+                        "publicationName": jdata.get("publicationName") or cand.get("journal") or "",
+                        "volume": jdata.get("volume") or cand.get("volume") or "",
+                        "issue": jdata.get("issue") or cand.get("issue") or "",
+                        "pageRange": jdata.get("pageRange") or cand.get("pages_or_number") or "",
+                        "coverDate": jdata.get("pubDate") or "",
+                        "pubType": "OA_JATS",
+                        "abstract": jdata.get("abstract") or cand.get("abstract") or "",
+                        "orig_len": jdata.get("orig_len") or len(body_txt),
+                        "formulas_count": len(jdata.get("formulas") or []),
+                        "ref_count": jdata.get("ref_count") or len(jdata.get("references") or []),
+                        "body_snippets": snips,
+                    })
+                    continue
+
+        if pub.is_wiley_doi(d):
+            pp = wi_client.pdf_dir / (slug + ".pdf")
+            if pp.is_file():
+                mp = wi_client.meta_dir / (slug + ".json")
+                wmeta = _load_json(mp) if mp.is_file() else {}
+                ascii_len, snips = pub.extract_pdf_text_snippets(pp, kw_re=kw_re)
+                entries.append({
+                    "doi": d,
+                    "source_format": "WILEY_PDF",
+                    "view": "PDF",
+                    "title": cand.get("title") or wmeta.get("title") or "",
+                    "publicationName": cand.get("journal") or "",
+                    "volume": cand.get("volume") or "",
+                    "issue": cand.get("issue") or "",
+                    "pageRange": cand.get("pages_or_number") or "",
+                    "coverDate": cand.get("print_date") or cand.get("published_date") or "",
+                    "pubType": "PDF",
+                    "abstract": cand.get("abstract") or "",
+                    "pdf_path": str(pp),
+                    "pdf_bytes": pp.stat().st_size,
+                    "orig_len": ascii_len,
+                    "body_snippets": snips,
+                })
+                continue
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -934,17 +1858,104 @@ def _cmd_digest(args):
         lines = []
         for e in entries:
             lines.append("=== {} [{} Vol.{} {} {}] ({}, orig_len={}) ===".format(
-                e["doi"], e["publicationName"], e["volume"], e["pageRange"], e["coverDate"], e["view"], e["orig_len"]
+                e["doi"], e["publicationName"], e["volume"], e["pageRange"], e["coverDate"],
+                e.get("source_format") or e.get("view"), e["orig_len"]
             ))
             lines.append("TITLE: " + e["title"])
             lines.append("ABS: " + e["abstract"])
-            if e["body_snippets"]:
+            if e.get("pdf_path"):
+                lines.append("PDF_PATH: {} ({} bytes)".format(e["pdf_path"], e.get("pdf_bytes", 0)))
+            if e.get("body_snippets"):
                 lines.append("BODY_SNIPPETS:")
                 for s in e["body_snippets"]:
                     lines.append("  * " + s)
             lines.append("")
         out_path.write_text("\n".join(lines), encoding="utf-8")
-    print(json.dumps({"digested": len(entries), "out": str(out_path)}, ensure_ascii=False))
+    print(json.dumps({"cache_dir": str(cache_dir), "digested": len(entries), "out": str(out_path)}, ensure_ascii=False))
+    return 0
+
+
+def _cmd_backfill_scopus(args):
+    import csv
+    import io
+
+    pub = _import_publishers()
+    run_dir = Path(args.run_dir).resolve()
+    cache_dir = resolve_cache_dir(getattr(args, "cache", None), fallback_parent=run_dir.parent, require_configured=True)
+    cand_path = run_dir / "candidate_papers.jsonl"
+    if not cand_path.is_file():
+        raise ValueError("Missing candidate_papers.jsonl in run_dir: " + str(run_dir))
+    rows = [json.loads(line) for line in cand_path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+
+    use_springer = getattr(args, "springer", "auto") != "off"
+    sp_client = (
+        pub.SpringerClient(
+            cache_dir,
+            max_calls=getattr(args, "springer_max_calls", pub.DEFAULT_SPRINGER_MAX_CALLS),
+            reserve=getattr(args, "springer_reserve", pub.DEFAULT_SPRINGER_RESERVE),
+            allow_below_reserve=args.allow_below_reserve,
+            offline=args.offline,
+            refresh=args.refresh,
+        )
+        if use_springer else None
+    )
+    sp_stats = pub.backfill_candidates_springer_meta(sp_client, rows) if sp_client else {}
+
+    el_client = ElsevierClient(
+        cache_dir,
+        max_calls=args.max_calls,
+        reserve=args.reserve,
+        allow_below_reserve=args.allow_below_reserve,
+        offline=args.offline,
+        refresh=args.refresh,
+        scopus_view=args.scopus_view,
+    )
+    scopus_stats = backfill_candidates_scopus_complete(el_client, rows)
+    sd_stats = backfill_candidates_meta_abs(el_client, rows)
+
+    _atomic_write(cand_path, ("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else "")).encode("utf-8"))
+
+    csv_path = run_dir / "candidate_papers.csv"
+    if csv_path.is_file():
+        fields = ["record_id", "journal", "title", "doi", "authors", "year_status", "year_basis", "channels", "matches", "paper_url"]
+        sio = io.StringIO()
+        writer = csv.DictWriter(sio, fields, extrasaction="ignore")
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({k: json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v for k, v in r.items()})
+        _atomic_write(csv_path, ("\ufeff" + sio.getvalue()).encode("utf-8"))
+
+    manifest_path = run_dir / "run_manifest.json"
+    if manifest_path.is_file():
+        manifest = _load_json(manifest_path)
+        by_jid = {}
+        for r in rows:
+            by_jid.setdefault(r.get("journal_id"), []).append(r)
+        for js in manifest.get("journal_stats") or []:
+            jid = js.get("journal_id")
+            if jid in by_jid:
+                js["candidates_with_abstract"] = sum(bool((r.get("abstract") or "").strip()) for r in by_jid[jid])
+        manifest["elsevier_quota_backfill"] = {
+            "completed_at": _now_utc_iso(),
+            "cache_dir": str(cache_dir),
+            "springer_stats": sp_stats,
+            "scopus_stats": scopus_stats,
+            "sciencedirect_stats": sd_stats,
+            "elsevier_quota": el_client.summary(),
+            "springer_quota": sp_client.summary() if sp_client else None,
+        }
+        _save_json(manifest_path, manifest)
+
+    out = {
+        "cache_dir": str(cache_dir),
+        "run_dir": str(run_dir),
+        "springer_stats": sp_stats,
+        "scopus_stats": scopus_stats,
+        "sciencedirect_stats": sd_stats,
+        "elsevier_summary": el_client.summary(),
+        "springer_summary": sp_client.summary() if sp_client else None,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -955,40 +1966,73 @@ def _cmd_verify_no_leak(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Black-box Elsevier literature API helper")
+    pub = _import_publishers()
+    ap = argparse.ArgumentParser(description="Black-box multi-publisher literature API helper")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check-env", help="Report boolean credential availability without printing secrets")
+    ce = sub.add_parser("check-env", help="Report boolean credential availability, cache configuration, and one-time upgrade notices")
+    ce.add_argument("--cache", type=Path, default=None)
+    ce.add_argument("--project-dir", type=Path, default=None)
+    ce.add_argument("--scan-legacy", action="store_true", help="Force scanning for legacy caches and duplicate skill installs")
 
-    qs = sub.add_parser("quota-status", help="Inspect cached Elsevier weekly quota state offline")
-    qs.add_argument("--cache", required=True, type=Path)
+    cc = sub.add_parser("cache-config", help="Configure user-chosen cache directory/mode and upgrade-check preferences")
+    cc.add_argument("--mode", choices=("global", "per-project"), default=None)
+    cc.add_argument("--path", type=Path, default=None)
+    cc.add_argument("--dismiss-legacy-check", action="store_true")
+    cc.add_argument("--reset-legacy-check", action="store_true")
 
-    est = sub.add_parser("estimate", help="Estimate uncached Elsevier article calls offline")
-    est.add_argument("--cache", required=True, type=Path)
+    mc = sub.add_parser("migrate-cache", help="Safely merge legacy per-project caches into the target shared cache directory")
+    mc.add_argument("--from", dest="sources", nargs="+", required=True, type=Path)
+    mc.add_argument("--to", dest="target", type=Path, default=None)
+    mc.add_argument("--delete-source", action="store_true")
+
+    qs = sub.add_parser("quota-status", help="Inspect cached Elsevier, Springer, and Wiley quota state offline")
+    qs.add_argument("--cache", type=Path, default=None)
+
+    est = sub.add_parser("estimate", help="Estimate uncached article calls across Elsevier, Springer OA, and Wiley TDM")
+    est.add_argument("--cache", type=Path, default=None)
     est.add_argument("--run-dir", type=Path)
     est.add_argument("--dois")
     est.add_argument("--dois-file", type=Path)
 
     for cmd_name in ("fetch-meta", "fetch-full"):
-        fp = sub.add_parser(cmd_name, help="Fetch Elsevier article metadata/abstract or full text")
-        fp.add_argument("--cache", required=True, type=Path)
+        fp = sub.add_parser(cmd_name, help="Fetch article metadata/abstract or full text across publishers")
+        fp.add_argument("--cache", type=Path, default=None)
         fp.add_argument("--run-dir", type=Path)
         fp.add_argument("--dois")
         fp.add_argument("--dois-file", type=Path)
         fp.add_argument("--max-calls", type=int, default=DEFAULT_MAX_CALLS)
         fp.add_argument("--reserve", type=int, default=DEFAULT_RESERVE)
+        fp.add_argument("--springer-max-calls", type=int, default=pub.DEFAULT_SPRINGER_MAX_CALLS)
+        fp.add_argument("--springer-reserve", type=int, default=pub.DEFAULT_SPRINGER_RESERVE)
         fp.add_argument("--allow-below-reserve", action="store_true")
         fp.add_argument("--offline", action="store_true")
         fp.add_argument("--refresh", action="store_true")
+        if cmd_name == "fetch-full":
+            fp.add_argument("--publishers", choices=("auto", "elsevier", "springer", "wiley"), default="auto")
 
-    dg = sub.add_parser("digest", help="Extract clean offline evidence snippets from cached Elsevier JSON")
-    dg.add_argument("--cache", required=True, type=Path)
+    dg = sub.add_parser("digest", help="Extract offline evidence snippets from cached Elsevier JSON, Springer JATS, and Wiley PDF")
+    dg.add_argument("--cache", type=Path, default=None)
     dg.add_argument("--run-dir", type=Path)
     dg.add_argument("--dois")
     dg.add_argument("--dois-file", type=Path)
     dg.add_argument("--plan", type=Path)
     dg.add_argument("--keywords")
     dg.add_argument("--out", required=True, type=Path)
+
+    for bs_name in ("backfill-scopus", "backfill-abstracts"):
+        bs = sub.add_parser(bs_name, help="Backfill candidate abstracts via Springer Meta, Scopus COMPLETE, and ScienceDirect")
+        bs.add_argument("--cache", type=Path, default=None)
+        bs.add_argument("--run-dir", required=True, type=Path)
+        bs.add_argument("--scopus-view", choices=("auto", "complete", "standard"), default="auto")
+        bs.add_argument("--springer", choices=("auto", "on", "off"), default="auto")
+        bs.add_argument("--max-calls", type=int, default=DEFAULT_MAX_CALLS)
+        bs.add_argument("--reserve", type=int, default=DEFAULT_RESERVE)
+        bs.add_argument("--springer-max-calls", type=int, default=pub.DEFAULT_SPRINGER_MAX_CALLS)
+        bs.add_argument("--springer-reserve", type=int, default=pub.DEFAULT_SPRINGER_RESERVE)
+        bs.add_argument("--allow-below-reserve", action="store_true")
+        bs.add_argument("--offline", action="store_true")
+        bs.add_argument("--refresh", action="store_true")
 
     vl = sub.add_parser("verify-no-leak", help="Verify zero credential strings appear in target paths")
     vl.add_argument("--paths", nargs="+", required=True, type=Path)
@@ -997,6 +2041,10 @@ def main():
     try:
         if args.cmd == "check-env":
             return _cmd_check_env(args)
+        if args.cmd == "cache-config":
+            return _cmd_cache_config(args)
+        if args.cmd == "migrate-cache":
+            return _cmd_migrate_cache(args)
         if args.cmd == "quota-status":
             return _cmd_quota_status(args)
         if args.cmd == "estimate":
@@ -1007,6 +2055,8 @@ def main():
             return _cmd_fetch(args, "FULL")
         if args.cmd == "digest":
             return _cmd_digest(args)
+        if args.cmd in ("backfill-scopus", "backfill-abstracts"):
+            return _cmd_backfill_scopus(args)
         if args.cmd == "verify-no-leak":
             return _cmd_verify_no_leak(args)
     except QuotaPause as pause:

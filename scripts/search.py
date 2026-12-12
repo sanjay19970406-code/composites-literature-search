@@ -20,6 +20,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 import elsevier  # noqa: E402
+import publishers  # noqa: E402
 
 
 CR_FIELDS = "DOI,ISSN,title,author,published,published-print,published-online,container-title,volume,issue,page,article-number,abstract,URL,type"
@@ -146,6 +147,7 @@ def openalex_record(item):
     b = item.get("biblio") or {}
     loc = item.get("best_oa_location") or {}
     primary = item.get("primary_location") or {}
+    is_oa = bool(loc.get("is_oa") or loc.get("pdf_url") or loc.get("landing_page_url"))
     return dict(doi=item.get("doi"), openalex_id=item.get("id"), title=clean(item.get("display_name")),
                 authors=[a.get("author", {}).get("display_name", "") for a in item.get("authorships", [])],
                 volume=b.get("volume"), issue=b.get("issue"),
@@ -153,32 +155,52 @@ def openalex_record(item):
                 openalex_year=item.get("publication_year"), openalex_date=item.get("publication_date"),
                 abstract=clean(abstract), abstract_source="OpenAlex", open_access_url=loc.get("pdf_url") or loc.get("landing_page_url"),
                 paper_url=primary.get("landing_page_url"), keywords=[k["display_name"] for k in item.get("keywords", []) if k.get("display_name")],
-                document_type=item.get("type"))
+                document_type=item.get("type"), is_oa=is_oa)
+
+
+def springer_record(item):
+    return dict(
+        doi=item.get("doi") or "",
+        title=clean(item.get("title")),
+        authors=item.get("authors") or [],
+        keywords=item.get("keywords") or [],
+        volume=item.get("volume") or "",
+        issue=item.get("issue") or "",
+        pages_or_number=item.get("pages_or_number") or "",
+        print_date=item.get("print_date") or "",
+        print_date_source=item.get("print_date_source") or "",
+        online_date=item.get("online_date") or "",
+        published_date=item.get("published_date") or "",
+        abstract=clean(item.get("abstract")),
+        abstract_source=item.get("abstract_source") or "",
+        paper_url="",
+        document_type=item.get("document_type") or "",
+        is_oa=item.get("is_oa"),
+    )
 
 
 def scopus_record(item):
-    issn = str(item.get("prism:issn") or "").strip()
-    vol = str(item.get("volume") or item.get("prism:volume") or "").strip()
-    cover = str(item.get("prism:coverDate") or "").strip()
-    author_raw = item.get("dc:creator") or ""
-    authors = [author_raw] if author_raw else []
-    print_date = cover[:7] if (vol and len(cover) >= 7) else ""
+    parsed = elsevier.parse_scopus_entry(item)
+    if not parsed:
+        return {}
+    abstract = clean(parsed.get("abstract"))
     return dict(
-        doi=item.get("prism:doi") or "",
-        title=clean(item.get("dc:title")),
-        authors=authors,
-        volume=vol,
-        issue=item.get("prism:issueIdentifier") or "",
-        pages_or_number=item.get("prism:pageRange") or "",
-        print_date=print_date,
-        print_date_source="elsevier-cover-date" if print_date else "",
+        doi=parsed.get("doi") or "",
+        title=clean(parsed.get("title")),
+        authors=parsed.get("authors") or [],
+        keywords=parsed.get("keywords") or [],
+        volume=parsed.get("volume") or "",
+        issue=parsed.get("issue") or "",
+        pages_or_number=parsed.get("pages_or_number") or "",
+        print_date=parsed.get("print_date") or "",
+        print_date_source=parsed.get("print_date_source") or "",
         online_date="",
-        published_date=cover if len(cover) >= 4 else "",
-        abstract="",
-        abstract_source="",
+        published_date=parsed.get("published_date") or "",
+        abstract=abstract,
+        abstract_source=parsed.get("abstract_source") or "",
         paper_url="",
-        document_type=item.get("subtypeDescription") or "",
-        scopus_id=item.get("dc:identifier") or "",
+        document_type=parsed.get("document_type") or "",
+        scopus_id=parsed.get("scopus_id") or "",
     )
 
 
@@ -191,6 +213,8 @@ def add(pool, journal, item, channel, indexed=""):
         row = crossref_record(item)
     elif channel.startswith("Scopus"):
         row = scopus_record(item)
+    elif channel.startswith("Springer"):
+        row = springer_record(item)
     else:
         row = openalex_record(item)
     doi = normdoi(row["doi"])
@@ -198,7 +222,7 @@ def add(pool, journal, item, channel, indexed=""):
     if not key:
         return
     dest = pool.setdefault(key, dict(record_id=key, doi=doi, journal_id=journal["id"], journal=journal["title"],
-                                     channels=[], indexed_queries=[], scopus_queries=[], keywords=[], matches=[]))
+                                     channels=[], indexed_queries=[], scopus_queries=[], springer_queries=[], keywords=[], matches=[]))
     if dest["journal_id"] != journal["id"]:
         raise ValueError("Conflicting journal identity for " + key)
     if doi:
@@ -206,15 +230,27 @@ def add(pool, journal, item, channel, indexed=""):
     if channel not in dest["channels"]:
         dest["channels"].append(channel)
     if indexed:
-        target_q = dest["scopus_queries"] if channel.startswith("Scopus") else dest["indexed_queries"]
+        if channel.startswith("Scopus"):
+            target_q = dest["scopus_queries"]
+        elif channel.startswith("Springer"):
+            target_q = dest["springer_queries"]
+        else:
+            target_q = dest["indexed_queries"]
         if indexed not in target_q:
             target_q.append(indexed)
     if row.get("abstract") and not dest.get("abstract"):
         dest["abstract_source"] = row["abstract_source"]
     if row.get("print_date") and not dest.get("print_date") and row.get("print_date_source"):
         dest["print_date_source"] = row["print_date_source"]
+    if row.get("is_oa") is not None and dest.get("is_oa") is None:
+        dest["is_oa"] = row["is_oa"]
+    if len(row.get("authors") or []) > len(dest.get("authors") or []):
+        dest["authors"] = row["authors"]
+    for kw in row.get("keywords") or []:
+        if kw not in dest["keywords"]:
+            dest["keywords"].append(kw)
     for k, v in row.items():
-        if k not in ("doi", "abstract_source", "print_date_source", "scopus_id") and v and not dest.get(k):
+        if k not in ("doi", "abstract_source", "print_date_source", "scopus_id", "authors", "keywords", "is_oa") and v and not dest.get(k):
             dest[k] = v
 
 
@@ -241,6 +277,7 @@ def screen(row, patterns, years):
     row["matches"] = [hit for group in GROUPS for hit in hits[group]]
     row["matches"].extend(dict(field="openalex_index_query", term=q, snippet="") for q in row["indexed_queries"])
     row["matches"].extend(dict(field="scopus_index_query", term=q, snippet="") for q in row.get("scopus_queries", []))
+    row["matches"].extend(dict(field="springer_index_query", term=q, snippet="") for q in row.get("springer_queries", []))
     print_year = str(row.get("print_date", ""))[:4]
     in_years = {str(y) for y in years}
     if print_year:
@@ -255,7 +292,7 @@ def screen(row, patterns, years):
     row["year_basis"] = basis
     y = print_year or str(row.get("published_date") or row.get("online_date") or row.get("openalex_year") or "")[:4]
     row["year_status"] = "in-range" if y in in_years else "out-of-range" if print_year else "check-year"
-    return bool(hits["direct_terms"] or row["indexed_queries"] or row.get("scopus_queries") or (hits["material_terms"] and hits["expansion_terms"]))
+    return bool(hits["direct_terms"] or row["indexed_queries"] or row.get("scopus_queries") or row.get("springer_queries") or (hits["material_terms"] and hits["expansion_terms"]))
 
 
 def category(source, jid, years, query):
@@ -286,6 +323,23 @@ def unpack(body, oa):
     return msg["items"], msg["total-results"], msg.get("next-cursor")
 
 
+def _stage1_ttl_days(stat):
+    """Return cache TTL in days by publication year (None = permanent once complete)."""
+    if (
+        stat.get("source") in ("Crossref pub-date", "Crossref print-pub-date", "OpenAlex bibliography")
+        and isinstance(stat.get("years"), list)
+        and len(stat["years"]) == 1
+    ):
+        current_year = datetime.datetime.now(elsevier.CN_TZ).year
+        y = int(stat["years"][0])
+        if y <= current_year - 2:
+            return None
+        if y == current_year - 1:
+            return 30
+        return 7
+    return 7
+
+
 def query_pages(cache, endpoint, params, stat, offline, max_pages, consumer, refresh):
     oa = stat["source"].startswith("OpenAlex")
     base = endpoint + "?" + urlencode(params)
@@ -294,12 +348,22 @@ def query_pages(cache, endpoint, params, stat, offline, max_pages, consumer, ref
     manifest = directory / "manifest.json"
     stat["query"] = base
     previous = load(manifest) if manifest.is_file() else None
-    recent = False
+    ttl_days = _stage1_ttl_days(stat)
+    age = None
     if previous and previous.get("retrieved_at"):
-        stamp = datetime.datetime.fromisoformat(previous["retrieved_at"])
-        age = datetime.datetime.now(datetime.timezone.utc) - stamp
-        recent = age < datetime.timedelta(days=1)
-    if previous and (offline or (not refresh and recent and previous["status"] == "complete")):
+        try:
+            stamp = datetime.datetime.fromisoformat(str(previous["retrieved_at"]).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+            age = datetime.datetime.now(datetime.timezone.utc) - stamp
+        except ValueError:
+            age = None
+    is_valid_cache = bool(
+        previous
+        and previous.get("status") == "complete"
+        and (ttl_days is None or (age is not None and age < datetime.timedelta(days=ttl_days)))
+    )
+    if previous and (offline or (not refresh and is_valid_cache)):
         stat.update(previous)
         for page in previous["pages"]:
             raw = (directory / (page + ".json")).read_bytes()
@@ -365,8 +429,8 @@ def quoted(terms):
 def indexed_queries(plan):
     for direct in chunks(plan.get("direct_terms", []), 8):
         yield quoted(direct)
-    for materials in chunks(plan.get("material_terms", []), 8):
-        for expansion in chunks(plan.get("expansion_terms", []), 8):
+    for materials in chunks(plan.get("material_terms", []), 5):
+        for expansion in chunks(plan.get("expansion_terms", []), 5):
             yield "(" + quoted(materials) + ") AND (" + quoted(expansion) + ")"
 
 
@@ -378,7 +442,7 @@ def oa_journal(item, lookup):
     return None
 
 
-def collect(args, pool, journals, years, plan, elsevier_client=None):
+def collect(args, pool, journals, years, plan, elsevier_client=None, springer_client=None):
     statuses = []
     oa_endpoint = "https://api.openalex.org/works"
 
@@ -416,6 +480,18 @@ def collect(args, pool, journals, years, plan, elsevier_client=None):
             filters = "primary_location.source.issn:" + "|".join(by_issn) + ",publication_year:" + "|".join(map(str, adjacent))
             run("OpenAlex indexed search", scope, adjacent, oa_endpoint,
                 dict(filter=filters, search=term_query, select=OA_FIELDS, per_page=100), consume)
+
+    if springer_client is not None:
+        springer_statuses = publishers.springer_meta_search_plan(
+            springer_client,
+            journals,
+            years,
+            plan,
+            pool,
+            lambda j, entry, q: add(pool, j, entry, "Springer Meta search", q),
+            max_results=args.springer_max_results,
+        )
+        statuses.extend(springer_statuses)
 
     if elsevier_client is not None:
         scopus_statuses = elsevier.scopus_search_plan(
@@ -522,7 +598,7 @@ def main():
     ap.add_argument("--plan", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--registry", default=REGISTRY, type=Path)
-    ap.add_argument("--cache", type=Path, help="Shared cache for exact journal/year and index queries")
+    ap.add_argument("--cache", type=Path, default=None, help="Shared cache directory for exact journal/year and index queries (default: user-configured cache directory)")
     ap.add_argument("--offline", action="store_true", help="Read cached metadata without network requests")
     ap.add_argument("--pilot-dir", type=Path, help="Read-only replay of a legacy pilot's raw snapshots; use with --offline")
     ap.add_argument("--refresh", action="store_true", help="Fetch fresh metadata even for previously complete queries")
@@ -533,14 +609,25 @@ def main():
                     help="Max live Elsevier API calls in this run before pausing")
     ap.add_argument("--elsevier-reserve", type=int, default=elsevier.DEFAULT_RESERVE,
                     help="Weekly X-RateLimit-Remaining reserve floor before pausing")
+    ap.add_argument("--springer", choices=("auto", "on", "off"), default="auto",
+                    help="Enable Springer Meta v2 search and candidate abstract enrichment for Springer/Nature venues")
+    ap.add_argument("--springer-max-calls", type=int, default=publishers.DEFAULT_SPRINGER_MAX_CALLS,
+                    help="Max live Springer API calls in this run before pausing")
+    ap.add_argument("--springer-reserve", type=int, default=publishers.DEFAULT_SPRINGER_RESERVE,
+                    help="Daily Springer remaining quota reserve floor before pausing")
+    ap.add_argument("--springer-max-results", type=int, default=publishers.DEFAULT_SPRINGER_MAX_RESULTS,
+                    help="Max entries fetched per Springer Meta boolean query")
     ap.add_argument("--allow-below-reserve", action="store_true",
-                    help="Explicitly allow continuing below weekly reserve floor after user confirmation")
+                    help="Explicitly allow continuing below weekly/daily reserve floor after user confirmation")
     ap.add_argument("--scopus-max-results", type=int, default=elsevier.DEFAULT_SCOPUS_MAX_RESULTS,
                     help="Max entries fetched per Scopus boolean query")
+    ap.add_argument("--scopus-view", choices=("auto", "complete", "standard"), default="auto",
+                    help="Scopus Search view mode; auto tries COMPLETE for third-party abstracts and falls back to STANDARD")
     args = ap.parse_args()
     args.out = args.out.resolve()
-    args.cache = (args.cache or args.out.parent / ".literature-cache").resolve()
+    args.cache = elsevier.resolve_cache_dir(args.cache, fallback_parent=args.out.parent, require_configured=True)
     if (args.max_pages < 0 or args.elsevier_max_calls < 0 or args.elsevier_reserve < 0
+            or args.springer_max_calls < 0 or args.springer_reserve < 0 or args.springer_max_results < 0
             or args.scopus_max_results < 0 or (args.pilot_dir and not args.offline) or (args.refresh and args.offline)):
         ap.error("Use nonnegative limits; pilot replay requires --offline; --refresh requires online mode.")
     skill = Path(__file__).resolve().parents[1]
@@ -566,8 +653,30 @@ def main():
             allow_below_reserve=args.allow_below_reserve,
             offline=args.offline,
             refresh=args.refresh,
+            scopus_view=args.scopus_view,
         )
         if use_elsevier else None
+    )
+    use_springer = False
+    if not args.pilot_dir and args.springer != "off":
+        if args.springer == "on":
+            if not args.offline and not elsevier.has_credential("SPRINGER_META_API_KEY"):
+                ap.error("--springer on requires SPRINGER_META_API_KEY in environment or ~/.env.")
+            use_springer = True
+        else:
+            use_springer = (args.offline and (args.cache / "springer").is_dir()) or (
+                not args.offline and elsevier.has_credential("SPRINGER_META_API_KEY")
+            )
+    sp_client = (
+        publishers.SpringerClient(
+            args.cache,
+            max_calls=args.springer_max_calls,
+            reserve=args.springer_reserve,
+            allow_below_reserve=args.allow_below_reserve,
+            offline=args.offline,
+            refresh=args.refresh,
+        )
+        if use_springer else None
     )
     plan = load(args.plan)
     journals, years = read_scope(plan, load(args.registry))
@@ -592,13 +701,17 @@ def main():
         pool = {}
         started = now()
         statuses = (pilot_import(args.pilot_dir, pool, journals, years, plan) if args.pilot_dir
-                    else collect(args, pool, journals, years, plan, elsevier_client=el_client))
+                    else collect(args, pool, journals, years, plan, elsevier_client=el_client, springer_client=sp_client))
         candidates = []
         for row in pool.values():
             if screen(row, patterns, years):
                 candidates.append(row)
-        if el_client is not None and candidates:
-            elsevier.backfill_candidates_meta_abs(el_client, candidates)
+        if candidates and (sp_client is not None or el_client is not None):
+            if sp_client is not None:
+                publishers.backfill_candidates_springer_meta(sp_client, candidates)
+            if el_client is not None:
+                elsevier.backfill_candidates_scopus_complete(el_client, candidates)
+                elsevier.backfill_candidates_meta_abs(el_client, candidates)
             candidates = [row for row in pool.values() if screen(row, patterns, years)]
         for row in pool.values():
             for field in ("volume", "issue", "pages_or_number", "print_date", "published_date", "online_date",
@@ -629,6 +742,8 @@ def main():
         )
         if el_client is not None:
             manifest_obj["elsevier_quota"] = el_client.summary()
+        if sp_client is not None:
+            manifest_obj["springer_quota"] = sp_client.summary()
         save(args.out / "run_manifest.json", manifest_obj)
         print("{} records; {} candidates; {} coverage gaps".format(len(pool), len(candidates), gaps))
     except elsevier.QuotaPause as pause:

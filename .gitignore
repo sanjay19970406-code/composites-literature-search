@@ -6,3 +6,5 @@ Thumbs.db
 .env.*
 .literature-cache/
 .elsevier-cache/
+.local_config.json
+*_V[0-9]*.*
