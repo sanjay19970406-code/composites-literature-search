@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -26,7 +27,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-SKILL_VERSION = "3.2.0"
+SKILL_VERSION = "3.2.1"
 CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
 DEFAULT_MAX_CALLS = 600
 DEFAULT_RESERVE = 2000
@@ -1375,6 +1376,46 @@ def _should_replace_cache_file(rel_path, src_file, dst_file):
     return False
 
 
+def _rmtree_force(target_dir):
+    """Remove directory tree across OSes, clearing Windows/OneDrive read-only flags and retrying brief sync locks."""
+
+    def _clear_win_readonly(p):
+        if sys.platform.startswith("win"):
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                attr = k32.GetFileAttributesW(str(p))
+                if attr != -1 and (attr & 7):
+                    k32.SetFileAttributesW(str(p), attr & ~7)
+            except Exception:
+                pass
+        try:
+            os.chmod(p, stat.S_IWRITE)
+        except OSError:
+            pass
+
+    def _retry_remove(func, p, exc):
+        if func not in (os.unlink, os.rmdir, os.remove):
+            raise exc
+        for delay in (0.0, 0.15, 0.4, 1.0):
+            if delay > 0:
+                time.sleep(delay)
+            _clear_win_readonly(p)
+            try:
+                func(p)
+                return
+            except OSError as retry_exc:
+                if not Path(p).exists():
+                    return
+                exc = retry_exc
+        raise exc
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(str(target_dir), onexc=_retry_remove)
+    else:
+        shutil.rmtree(str(target_dir), onerror=lambda f, p, ei: _retry_remove(f, p, ei[1]))
+
+
 def _cmd_migrate_cache(args):
     target = resolve_cache_dir(explicit_cache=args.target, require_configured=True)
     target.mkdir(parents=True, exist_ok=True)
@@ -1419,7 +1460,7 @@ def _cmd_migrate_cache(args):
             missing = [str(rel) for rel in src_rels if not (target / rel).is_file()]
             if missing:
                 raise OSError("Verification failed before deleting source {}; missing files: {}".format(src, missing[:3]))
-            shutil.rmtree(str(src))
+            _rmtree_force(src)
             deleted = True
 
         merged_sources.append({
